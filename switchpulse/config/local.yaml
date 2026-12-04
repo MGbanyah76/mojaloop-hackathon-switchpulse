@@ -1,0 +1,6 @@
+# Overlay for local development (python switchpulse.py --profile local ...).
+# Data source UIDs come from local/grafana/provisioning/datasources/datasources.yaml.
+team: switchpulse-local
+grafana:
+  prometheus_uid: hub-prometheus
+  mysql_uid: hub-mysql

@@ -1,0 +1,281 @@
+"""
+Single source of every SQL and PromQL expression SwitchPulse uses.
+
+The dashboard, the alert rules, the baseline capture and the checks all build
+their queries here, so a fix in one place applies everywhere.
+
+SQL targets the Mojaloop central_ledger schema (MySQL):
+  transferStateChange(transferStateChangeId, transferId, transferStateId, reason, createdDate)
+  transferError(transferId PK, transferStateChangeId, errorCode, errorDescription, createdDate)
+  transferParticipant(transferId, participantCurrencyId, transferParticipantRoleTypeId, ...)
+  transferParticipantRoleType(transferParticipantRoleTypeId, name)   PAYER_DFSP / PAYEE_DFSP
+  participantCurrency(participantCurrencyId, participantId, currencyId, ...)
+  participant(participantId, name, ...)
+  transfer(transferId, amount, currencyId, ...)
+"""
+
+
+def _in(values):
+    return ", ".join(f"'{v}'" for v in values)
+
+
+class Sql:
+    """SQL builders. `time_filter` is either a Grafana macro such as
+    "$__timeFilter(tsc.createdDate)" (dashboards, baseline) or a plain predicate
+    such as "tsc.createdDate >= NOW() - INTERVAL 5 MINUTE" (alert rules, which
+    must use the database clock, the same clock central-ledger writes with)."""
+
+    def __init__(self, states):
+        self.ok = list(states["success"])
+        self.fail = list(states["failure"])
+        self.final = self.ok + self.fail
+
+    @staticmethod
+    def window(minutes, col="tsc.createdDate"):
+        return f"{col} >= NOW() - INTERVAL {int(minutes)} MINUTE"
+
+    # Payer and payee for each transfer. One row per role per transfer in P2P;
+    # COUNT(DISTINCT transferId) protects the counts if a transfer has more.
+    def parties_join(self, alias="tsc"):
+        return f"""JOIN transferParticipant tpa ON tpa.transferId = {alias}.transferId
+JOIN transferParticipantRoleType ra ON ra.transferParticipantRoleTypeId = tpa.transferParticipantRoleTypeId AND ra.name = 'PAYER_DFSP'
+JOIN participantCurrency pca ON pca.participantCurrencyId = tpa.participantCurrencyId
+JOIN participant pa ON pa.participantId = pca.participantId
+JOIN transferParticipant tpb ON tpb.transferId = {alias}.transferId
+JOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId AND rb.name = 'PAYEE_DFSP'
+JOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId
+JOIN participant pb ON pb.participantId = pcb.participantId"""
+
+    def _completed(self):
+        return f"COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ({_in(self.ok)}) THEN tsc.transferId END)"
+
+    def _failed(self):
+        return f"COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ({_in(self.fail)}) THEN tsc.transferId END)"
+
+    def _finished(self):
+        return f"COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ({_in(self.final)}) THEN tsc.transferId END)"
+
+    def _pct(self):
+        # NULL (not 0) when nothing finished: "no data" must never read as "0 % failures"
+        return f"100.0 * {self._failed()} / NULLIF({self._finished()}, 0)"
+
+    # ---- Event 1: failure rate -------------------------------------------
+    def failure_summary(self, time_filter, min_finished=0):
+        having = f"\nHAVING {self._finished()} >= {int(min_finished)}" if min_finished else ""
+        return f"""SELECT
+  {self._completed()} AS completed,
+  {self._failed()} AS failed,
+  {self._pct()} AS failure_pct
+FROM transferStateChange tsc
+WHERE {time_filter}
+  AND tsc.transferStateId IN ({_in(self.final)}){having}"""
+
+    def failure_pct_only(self, time_filter, min_finished=0):
+        having = f"\nHAVING {self._finished()} >= {int(min_finished)}" if min_finished else ""
+        return f"""SELECT
+  {self._pct()} AS failure_pct
+FROM transferStateChange tsc
+WHERE {time_filter}
+  AND tsc.transferStateId IN ({_in(self.final)}){having}"""
+
+    def failure_by_corridor(self, time_filter, min_finished=0, pct_only=False):
+        having = f"\nHAVING {self._finished()} >= {int(min_finished)}" if min_finished else ""
+        cols = (f"  {self._pct()} AS failure_pct" if pct_only else
+                f"  {self._completed()} AS completed,\n  {self._failed()} AS failed,\n  {self._pct()} AS failure_pct")
+        return f"""SELECT
+  pa.name AS payer,
+  pb.name AS payee,
+{cols}
+FROM transferStateChange tsc
+{self.parties_join()}
+WHERE {time_filter}
+  AND tsc.transferStateId IN ({_in(self.final)})
+GROUP BY pa.name, pb.name{having}
+ORDER BY failure_pct DESC"""
+
+    def outcomes_per_minute(self, group_expr):
+        return f"""SELECT
+  {group_expr},
+  {self._completed()} AS "Completed",
+  {self._failed()} AS "Failed"
+FROM transferStateChange tsc
+WHERE $__timeFilter(tsc.createdDate)
+  AND tsc.transferStateId IN ({_in(self.final)})
+GROUP BY 1
+ORDER BY 1"""
+
+    def failure_pct_per_minute(self, group_expr, baseline_pct, threshold_pct):
+        base = f",\n  {baseline_pct:.3f} AS \"Baseline\"" if baseline_pct is not None else ""
+        return f"""SELECT
+  {group_expr},
+  {self._pct()} AS "Failure %"{base},
+  {threshold_pct:.3f} AS "Alert threshold"
+FROM transferStateChange tsc
+WHERE $__timeFilter(tsc.createdDate)
+  AND tsc.transferStateId IN ({_in(self.final)})
+GROUP BY 1
+ORDER BY 1"""
+
+    def failures_by_error(self, time_filter):
+        return f"""SELECT
+  COALESCE(te.errorCode, 0) AS error_code,
+  COALESCE(MAX(te.errorDescription), MAX(tsc.reason), 'no error record') AS description,
+  COUNT(DISTINCT tsc.transferId) AS transfers,
+  COUNT(DISTINCT pa.name) AS payers,
+  COUNT(DISTINCT pb.name) AS payees
+FROM transferStateChange tsc
+{self.parties_join()}
+LEFT JOIN transferError te ON te.transferId = tsc.transferId
+WHERE {time_filter}
+  AND tsc.transferStateId IN ({_in(self.fail)})
+GROUP BY COALESCE(te.errorCode, 0)
+ORDER BY transfers DESC"""
+
+    def affected_transfers(self, time_filter, participant_filter=None, limit=500):
+        pf = f"\n  AND (pa.name REGEXP {participant_filter} OR pb.name REGEXP {participant_filter})" if participant_filter else ""
+        return f"""SELECT
+  tsc.createdDate AS time,
+  tsc.transferId AS transfer_id,
+  pa.name AS payer,
+  pb.name AS payee,
+  t.amount AS amount,
+  t.currencyId AS currency,
+  tsc.transferStateId AS state,
+  te.errorCode AS error_code,
+  COALESCE(te.errorDescription, tsc.reason) AS reason
+FROM transferStateChange tsc
+JOIN transfer t ON t.transferId = tsc.transferId
+{self.parties_join()}
+LEFT JOIN transferError te ON te.transferId = tsc.transferId
+WHERE {time_filter}
+  AND tsc.transferStateId IN ({_in(self.fail)}){pf}
+ORDER BY tsc.createdDate DESC
+LIMIT {int(limit)}"""
+
+    # ---- Event 2 cross-check: duration from the ledger (1 s resolution) ---
+    def durations_by_corridor(self, time_filter, slow_seconds):
+        return f"""SELECT
+  pa.name AS payer,
+  pb.name AS payee,
+  COUNT(*) AS transfers,
+  AVG(d.secs) AS avg_seconds,
+  MAX(d.secs) AS max_seconds,
+  SUM(CASE WHEN d.secs >= {int(slow_seconds)} THEN 1 ELSE 0 END) AS slow_transfers
+FROM (
+  SELECT tsc.transferId AS transferId,
+         TIMESTAMPDIFF(SECOND, MIN(rp.createdDate), MAX(tsc.createdDate)) AS secs
+  FROM transferStateChange tsc
+  JOIN transferStateChange rp ON rp.transferId = tsc.transferId AND rp.transferStateId = 'RECEIVED_PREPARE'
+  WHERE {time_filter}
+    AND tsc.transferStateId = 'COMMITTED'
+  GROUP BY tsc.transferId
+) d
+{self.parties_join(alias="d")}
+GROUP BY pa.name, pb.name
+ORDER BY avg_seconds DESC"""
+
+    # ---- monitoring health -------------------------------------------------
+    def finished_count(self, time_filter):
+        return f"""SELECT
+  {self._finished()} AS finished
+FROM transferStateChange tsc
+WHERE {time_filter}
+  AND tsc.transferStateId IN ({_in(self.final)})"""
+
+    @staticmethod
+    def last_activity():
+        return "SELECT MAX(createdDate) AS last_state_change FROM transferStateChange"
+
+    @staticmethod
+    def clock_check():
+        return ("SELECT NOW() AS db_now, UTC_TIMESTAMP() AS db_utc, "
+                "(SELECT MAX(createdDate) FROM transferStateChange) AS last_state_change")
+
+    REQUIRED_TABLES = ["transferStateChange", "transferError", "transferParticipant",
+                       "transferParticipantRoleType", "participantCurrency", "participant", "transfer"]
+
+    @classmethod
+    def tables_present(cls):
+        return ("SELECT table_name AS table_name FROM information_schema.tables "
+                f"WHERE table_schema = DATABASE() AND table_name IN ({_in(cls.REQUIRED_TABLES)})")
+
+    @staticmethod
+    def participants():
+        return "SELECT name AS __text, name AS __value FROM participant WHERE name <> 'Hub' AND isActive = 1 ORDER BY name"
+
+
+class Prom:
+    """PromQL builders. Mojaloop histograms are in seconds (prom-client timers;
+    tx_transfer observes ms / 1000). Default buckets: 0.01 0.05 0.1 0.5 1 2 5 s."""
+
+    def __init__(self, metrics):
+        self.m = metrics
+
+    def quantile(self, q, window, success_only=True):
+        sel = '{success="true"}' if success_only else ""
+        return (f"histogram_quantile({q}, sum by (le)"
+                f"(rate({self.m['transfer_e2e']}_bucket{sel}[{window}])))")
+
+    def quantile_over(self, q, window):
+        """Quantile of all samples in the whole window (for the baseline)."""
+        return (f"histogram_quantile({q}, sum by (le)"
+                f"(increase({self.m['transfer_e2e']}_bucket{{success=\"true\"}}[{window}])))")
+
+    def samples(self, window):
+        return f'sum(increase({self.m["transfer_e2e"]}_count{{success="true"}}[{window}]))'
+
+    def requests_rate(self, window="1m"):
+        return f"sum(rate({self.m['transfer_requests']}_count[{window}]))"
+
+    @staticmethod
+    def _avg(metric, window, by=""):
+        b = f" by ({by})" if by else ""
+        return f"(sum{b}(rate({metric}_sum[{window}])) / sum{b}(rate({metric}_count[{window}])))"
+
+    @staticmethod
+    def _avg_over(metric, window, by=""):
+        b = f" by ({by})" if by else ""
+        return f"(sum{b}(increase({metric}_sum[{window}])) / sum{b}(increase({metric}_count[{window}])))"
+
+    def phase_avg(self, phase, window):
+        return self._avg(self.m["phases"][phase], window)
+
+    def phase_avg_over(self, phase, window):
+        return self._avg_over(self.m["phases"][phase], window)
+
+    def phases_labelled(self, window):
+        """All phases in one vector, labelled phase="<name>"."""
+        return "\nor ".join(
+            f'label_replace({self.phase_avg(p, window)}, "phase", "{p}", "", "")'
+            for p in self.m["phases"])
+
+    def phase_slowdown(self, window, baselines, min_seconds):
+        """Ratio of each phase's current average to its baseline, only where the
+        phase is slower than min_seconds (avoids flagging noise on tiny values)."""
+        terms = []
+        for p, base in baselines.items():
+            if not base or p not in self.m["phases"]:
+                continue
+            a = self.phase_avg(p, window)
+            terms.append(f'label_replace(({a} / {base:.6f}) and ({a} > {min_seconds}), "phase", "{p}", "", "")')
+        return "\nor ".join(terms)
+
+    def phase_errors_labelled(self, window="1m"):
+        return "\nor ".join(
+            f'label_replace(sum(rate({m}_count{{success="false"}}[{window}])), "phase", "{p}", "", "")'
+            for p, m in self.m["phases"].items())
+
+    def callback_avg_by_dest(self, window):
+        return self._avg(self.m["callback_delivery"], window, "dest")
+
+    def callback_avg_over(self, window, by_dest=False):
+        return self._avg_over(self.m["callback_delivery"], window, "dest" if by_dest else "")
+
+    def callback_slowdown(self, window, base, min_seconds):
+        a = self.callback_avg_by_dest(window)
+        return f"({a} / {base:.6f}) and ({a} > {min_seconds})"
+
+    def all_metric_names(self):
+        names = {self.m["transfer_e2e"], self.m["callback_delivery"], self.m["transfer_requests"]}
+        names |= set(self.m["phases"].values())
+        return sorted(names)

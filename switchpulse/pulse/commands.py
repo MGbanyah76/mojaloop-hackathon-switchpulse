@@ -1,0 +1,300 @@
+"""SwitchPulse commands: check, baseline, render, deploy, incident."""
+import datetime as dt
+import json
+import logging
+import os
+import re
+import time
+
+import yaml
+
+from .grafana import Grafana, GrafanaError, frame_rows, frame_scalar, frame_series
+from .queries import Prom, Sql
+from .render import Renderer
+
+log = logging.getLogger("switchpulse")
+UTC = dt.timezone.utc
+TOP_BUCKET_SECONDS = 5.0   # largest finite bucket of Mojaloop's default histograms
+
+
+def _utc(ts):
+    return dt.datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pct(v):
+    return "n/a (no finished transfers)" if v is None else f"{float(v):.1f}%"
+
+
+def _parse_time(text):
+    t = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=UTC)
+    return t.timestamp()
+
+
+# ======================================================================= check
+def check(cfg, gf, out=print):
+    """Verify Grafana access, data sources, metric names, ledger tables and clock.
+    Returns the number of problems found."""
+    problems = 0
+
+    def ok(msg):
+        out(f"  [ok]   {msg}")
+
+    def bad(msg):
+        nonlocal problems
+        problems += 1
+        out(f"  [FAIL] {msg}")
+
+    def warn(msg):
+        out(f"  [warn] {msg}")
+
+    out(f"Grafana {gf.url}")
+    try:
+        h = gf.health()
+        ok(f"reachable, version {h.get('version', '?')}, database {h.get('database', '?')}")
+        gf.can_auth()
+        ok("token accepted")
+    except GrafanaError as e:
+        bad(str(e))
+        return problems
+
+    out("\nData sources")
+    try:
+        dss = gf.datasources()
+    except GrafanaError as e:
+        bad(f"cannot list data sources ({e}); the token may need the Editor role")
+        dss = []
+    for d in dss:
+        if d.get("type") in ("prometheus", "mysql"):
+            out(f"         {d['type']:<10} uid={d['uid']:<24} name={d['name']}")
+    g = cfg["grafana"]
+    uids = {d["uid"]: d for d in dss}
+    for key, typ in (("prometheus_uid", "prometheus"), ("mysql_uid", "mysql")):
+        u = g.get(key)
+        if not u or u == "CHANGE_ME":
+            bad(f"grafana.{key} is not set in config; copy the uid of the {typ} data source above")
+        elif dss and u not in uids:
+            bad(f"grafana.{key}={u} does not exist on this Grafana")
+        elif dss and uids[u]["type"] != typ:
+            bad(f"grafana.{key}={u} is a {uids[u]['type']} data source, expected {typ}")
+        else:
+            ok(f"{key} = {u}")
+    if problems:
+        return problems
+
+    prom_ds = {"type": "prometheus", "uid": g["prometheus_uid"]}
+    sql_ds = {"type": "mysql", "uid": g["mysql_uid"]}
+
+    out("\nPrometheus metrics (names in config/switchpulse.yaml -> metrics)")
+    try:
+        names = gf.prom_names(g["prometheus_uid"])
+        ok(f"{len(names)} metric names on this Prometheus")
+        moja = sorted(n for n in names if n.startswith("moja"))
+        for m in Prom(cfg["metrics"]).all_metric_names():
+            if f"{m}_count" in names:
+                ok(f"{m}")
+            else:
+                stem = re.sub(r"^moja_(ml_|cl_|qs_|als_)?", "", m)
+                cands = sorted({n[:-6] for n in moja if n.endswith("_count") and n[:-6].endswith(stem)})
+                bad(f"{m} not found" + (f"; candidates: {', '.join(cands)}" if cands else "; no similar metric"))
+        if f"{cfg['metrics']['transfer_e2e']}_bucket" not in names and f"{cfg['metrics']['transfer_e2e']}_count" in names:
+            bad(f"{cfg['metrics']['transfer_e2e']} has no _bucket series: percentiles cannot be computed")
+    except GrafanaError as e:
+        bad(f"cannot list metric names: {e}")
+
+    out("\nCentral ledger database")
+    try:
+        res = gf.query([{"refId": "T", "datasource": sql_ds, "rawSql": Sql.tables_present(), "format": "table"},
+                        {"refId": "K", "datasource": sql_ds, "rawSql": Sql.clock_check(), "format": "table"}])
+        present = {r.get("table_name") or r.get("TABLE_NAME") for r in frame_rows(res.get("T"))}
+        missing = [t for t in Sql.REQUIRED_TABLES if t not in present]
+        if missing:
+            bad(f"missing tables: {', '.join(missing)} (is the data source pointed at central_ledger?)")
+        else:
+            ok("all required tables present")
+        rows = frame_rows(res.get("K"))
+        if rows:
+            r = rows[0]
+            now_ms, utc_ms, last = r.get("db_now"), r.get("db_utc"), r.get("last_state_change")
+            if isinstance(now_ms, (int, float)) and isinstance(utc_ms, (int, float)):
+                off_h = (now_ms - utc_ms) / 3_600_000
+                if abs(off_h) > 0.02:
+                    warn(f"database clock is UTC{off_h:+.1f} h. Dashboard SQL time filters assume UTC; "
+                         "ask the facilitators or set the MySQL data source time zone accordingly")
+                else:
+                    ok("database clock is UTC")
+            if isinstance(last, (int, float)):
+                age = time.time() - last / 1000
+                (ok if age < 600 else warn)(f"last transfer state change {age / 60:.1f} min ago")
+            else:
+                warn("no transfer state changes found yet")
+    except GrafanaError as e:
+        bad(f"cannot query the central ledger: {e}")
+
+    out("\nTraffic in the last 10 minutes")
+    try:
+        sql = Sql(cfg["states"])
+        res = gf.query([{"refId": "F", "datasource": sql_ds, "format": "table",
+                         "rawSql": sql.failure_summary(Sql.window(10))},
+                        {"refId": "S", "datasource": prom_ds, "instant": True, "range": False,
+                         "expr": Prom(cfg["metrics"]).samples("10m")}])
+        r = (frame_rows(res.get("F")) or [{}])[0]
+        out(f"         ledger: completed={r.get('completed')} failed={r.get('failed')} failure%={r.get('failure_pct')}")
+        s = frame_scalar(res.get("S"))
+        out(f"         prometheus: successful transfer timings={s}")
+        if not r.get("completed") and not s:
+            warn("no traffic: start the load generator before taking a baseline")
+    except GrafanaError as e:
+        bad(f"traffic query failed: {e}")
+    return problems
+
+
+# ==================================================================== baseline
+def baseline(cfg, gf, end=None, start=None, force=False, out=print):
+    b = cfg["baseline"]
+    end = end or time.time()
+    start = start or end - 60 * int(b["observation_minutes"])
+    if end <= start:
+        raise ValueError("baseline end must be after start")
+    mins = max(1, int(round((end - start) / 60)))
+    win = f"{mins}m"
+    g = cfg["grafana"]
+    prom_ds = {"type": "prometheus", "uid": g["prometheus_uid"]}
+    sql_ds = {"type": "mysql", "uid": g["mysql_uid"]}
+    prom, sql = Prom(cfg["metrics"]), Sql(cfg["states"])
+    q = float(cfg["latency"]["quantile"])
+
+    def pq(ref, expr):
+        return {"refId": ref, "datasource": prom_ds, "expr": expr, "instant": True, "range": False}
+
+    queries = [pq("P95", prom.quantile_over(q, win)), pq("P50", prom.quantile_over(0.5, win)),
+               pq("N", prom.samples(win)), pq("CB", prom.callback_avg_over(win)),
+               pq("CBD", prom.callback_avg_over(win, by_dest=True))]
+    queries += [pq(f"PH_{p}", prom.phase_avg_over(p, win)) for p in cfg["metrics"]["phases"]]
+    res = gf.query(queries, start=end - 60, end=end)
+    led = gf.query([{"refId": "L", "datasource": sql_ds, "format": "table",
+                     "rawSql": sql.failure_summary("$__timeFilter(tsc.createdDate)")}], start=start, end=end)
+    r = (frame_rows(led.get("L")) or [{}])[0]
+    completed, failed = int(r.get("completed") or 0), int(r.get("failed") or 0)
+    finished = completed + failed
+    values = {
+        "finished_transfers": finished, "completed_transfers": completed, "failed_transfers": failed,
+        "failure_pct": None if finished == 0 else round(100.0 * failed / finished, 4),
+        "latency_samples": frame_scalar(res.get("N")),
+        "p95_seconds": frame_scalar(res.get("P95")),   # the configured quantile (default p95)
+        "p50_seconds": frame_scalar(res.get("P50")),
+        "callback_avg_seconds": frame_scalar(res.get("CB")),
+        "callback_avg_seconds_by_dfsp": {k.replace("dest=", ""): round(v, 6) for k, v in frame_series(res.get("CBD")).items()},
+        "phase_avg_seconds": {p: frame_scalar(res.get(f"PH_{p}")) for p in cfg["metrics"]["phases"]},
+    }
+    problems = []
+    if finished < int(b["min_completed_transfers"]):
+        problems.append(f"only {finished} finished transfers in the window (need {b['min_completed_transfers']})")
+    if not values["latency_samples"]:
+        problems.append("no latency samples from Prometheus (check metric names with `check`)")
+    if values["p95_seconds"] is None:
+        problems.append("p95 could not be computed")
+    elif values["p95_seconds"] >= TOP_BUCKET_SECONDS * 0.99:
+        problems.append("p95 is at the top histogram bucket (5 s): the baseline is not reliable")
+    for p in problems:
+        out(f"  [problem] {p}")
+    if problems and not force:
+        raise ValueError("baseline not saved; fix the problems above or re-run with --force")
+    doc = {
+        "captured_at_utc": _utc(time.time()),
+        "window": {"start_utc": _utc(start), "end_utc": _utc(end), "minutes": mins},
+        "source": {"grafana": gf.url, "prometheus_uid": g["prometheus_uid"], "mysql_uid": g["mysql_uid"]},
+        "forced": bool(problems),
+        "values": values,
+        "notes": "Measured from real sandbox traffic over the window above. "
+                 "Latency percentiles are interpolated from Mojaloop histogram buckets (0.01-5 s).",
+    }
+    path = cfg.path(b["file"])
+    with open(path, "w") as f:
+        f.write("# Written by `switchpulse.py baseline`. Re-run to replace; do not edit by hand.\n")
+        yaml.safe_dump(doc, f, sort_keys=False)
+    out(f"Baseline saved to {path}")
+    out(f"  finished={finished} failure%={values['failure_pct']} p95={values['p95_seconds']} p50={values['p50_seconds']}")
+    return doc
+
+
+# ====================================================================== deploy
+def _contact_settings(cp):
+    out = {}
+    for k, v in cp["settings"].items():
+        m = re.fullmatch(r"\$\{(\w+)\}", str(v))
+        if m:
+            val = os.environ.get(m.group(1))
+            if not val:
+                raise ValueError(f"environment variable {m.group(1)} is not set (needed by the contact point)")
+            out[k] = val
+        else:
+            out[k] = v
+    return dict(cp, settings=out)
+
+
+def deploy(cfg, gf, dry_run=False, out=print):
+    if not cfg.datasource_uids_set():
+        raise ValueError("set grafana.prometheus_uid and grafana.mysql_uid first (see `switchpulse.py check`)")
+    r = Renderer(cfg, gf.url)
+    dash, rules, cp = r.dashboard(), r.rules(), r.contact_point()
+    cp = _contact_settings(cp)
+    folder_title = f"{cfg['grafana']['folder']} ({cfg.team})"
+    out(f"Target {gf.url}  folder '{folder_title}'  dashboard {dash['uid']}  {len(rules)} rules")
+    if dry_run:
+        out("dry run: nothing changed")
+        return
+    out(f"  folder: {gf.ensure_folder(cfg.folder_uid, folder_title)}")
+    out(f"  contact point '{cp['name']}': {gf.upsert_contact_point(cp)}")
+    res = gf.put_dashboard(dash, cfg.folder_uid, f"switchpulse deploy {_utc(time.time())}")
+    out(f"  dashboard: {res.get('status', 'ok')} {gf.url}{res.get('url', '')}")
+    wanted = {x["uid"] for x in rules}
+    for rule in rules:
+        out(f"  rule {rule['uid']}: {gf.upsert_rule(rule)}")
+    existing = gf.get("/api/v1/provisioning/alert-rules").json()
+    for e in existing:
+        if e.get("ruleGroup") == cfg.rule_group and e.get("folderUID") == cfg.folder_uid and e["uid"] not in wanted:
+            gf.delete_rule(e["uid"])
+            out(f"  rule {e['uid']}: removed (no longer generated)")
+    gf.set_group_interval(cfg.folder_uid, cfg.rule_group, 30)
+    out("  rule group evaluation interval: 30s")
+    out("Done. Notification policies were not changed: rules route straight to the contact point.")
+
+
+# ==================================================================== incident
+def incident(cfg, gf, minutes=15, out=print):
+    """Ticket text listing the affected scope over the last N minutes."""
+    sql_ds = {"type": "mysql", "uid": cfg["grafana"]["mysql_uid"]}
+    sql = Sql(cfg["states"])
+    w = Sql.window(minutes)
+    res = gf.query([
+        {"refId": "S", "datasource": sql_ds, "format": "table", "rawSql": sql.failure_summary(w)},
+        {"refId": "C", "datasource": sql_ds, "format": "table", "rawSql": sql.failure_by_corridor(w)},
+        {"refId": "E", "datasource": sql_ds, "format": "table", "rawSql": sql.failures_by_error(w)},
+        {"refId": "T", "datasource": sql_ds, "format": "table", "rawSql": sql.affected_transfers(w, limit=50)},
+        {"refId": "D", "datasource": sql_ds, "format": "table",
+         "rawSql": sql.durations_by_corridor(w, cfg["latency"]["slow_transfer_seconds"])}])
+    s = (frame_rows(res.get("S")) or [{}])[0]
+    lines = [f"# SwitchPulse incident summary — last {minutes} min (generated {_utc(time.time())} UTC)", "",
+             f"Completed {s.get('completed')}, failed {s.get('failed')}, failure rate {_pct(s.get('failure_pct'))} "
+             f"(threshold {cfg.failure_threshold():.1f}%)", "", "## Corridors", "",
+             "| payer | payee | completed | failed | failure % |", "|---|---|---|---|---|"]
+    for r in frame_rows(res.get("C")):
+        lines.append(f"| {r.get('payer')} | {r.get('payee')} | {r.get('completed')} | {r.get('failed')} | {_pct(r.get('failure_pct'))} |")
+    lines += ["", "## Error codes", "", "| code | description | transfers |", "|---|---|---|"]
+    for r in frame_rows(res.get("E")):
+        lines.append(f"| {r.get('error_code')} | {r.get('description')} | {r.get('transfers')} |")
+    lines += ["", "## Slowest corridors (ledger, whole seconds)", "",
+              "| payer | payee | transfers | avg s | max s | slow |", "|---|---|---|---|---|---|"]
+    for r in frame_rows(res.get("D")):
+        lines.append(f"| {r.get('payer')} | {r.get('payee')} | {r.get('transfers')} | {r.get('avg_seconds')} | "
+                     f"{r.get('max_seconds')} | {r.get('slow_transfers')} |")
+    lines += ["", "## Affected transfers (latest 50 failed)", "",
+              "| transfer id | payer | payee | amount | state | error |", "|---|---|---|---|---|---|"]
+    for r in frame_rows(res.get("T")):
+        lines.append(f"| {r.get('transfer_id')} | {r.get('payer')} | {r.get('payee')} | {r.get('amount')} {r.get('currency')} "
+                     f"| {r.get('state')} | {r.get('error_code')} {r.get('reason') or ''} |")
+    text = "\n".join(lines) + "\n"
+    out(text)
+    return text

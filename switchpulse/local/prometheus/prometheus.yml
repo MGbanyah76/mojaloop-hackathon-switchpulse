@@ -1,0 +1,16 @@
+# Only for the optional "own-prometheus" profile. Replace the targets with the
+# Mojaloop service /metrics addresses the facilitators give you. Job names do not
+# matter to SwitchPulse; metric names do (run `switchpulse.py check`).
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: ml-api-adapter
+    static_configs: [{ targets: ["ML_API_ADAPTER_HOST:3000"] }]
+  - job_name: ml-api-adapter-notification
+    static_configs: [{ targets: ["ML_NOTIFICATION_HANDLER_HOST:3000"] }]
+  - job_name: central-ledger
+    static_configs: [{ targets: ["CENTRAL_LEDGER_HOST:3001"] }]
+  - job_name: quoting-service
+    static_configs: [{ targets: ["QUOTING_SERVICE_HOST:3002"] }]
+  - job_name: account-lookup-service
+    static_configs: [{ targets: ["ACCOUNT_LOOKUP_HOST:4002"] }]

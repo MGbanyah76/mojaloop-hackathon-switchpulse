@@ -1,0 +1,18 @@
+# hub-exporter configuration. Everything environment-specific lives here.
+
+# central-ledger admin API (ask the mentors for the sandbox URL)
+admin_api: http://central-ledger.sandbox.local:3001
+
+# Leave empty to monitor every active DFSP, or list the ones to watch
+participants: []
+#  - payerfsp
+#  - payeefsp
+
+exclude_participants: [Hub, hub]
+poll_seconds: 10
+timeout_seconds: 5
+listen_port: 9200
+
+# Extra HTTP headers if the admin API sits behind a gateway
+headers: {}
+#  Authorization: Bearer <token>

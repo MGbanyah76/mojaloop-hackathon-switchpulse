@@ -1,0 +1,1408 @@
+{
+  "uid": "switchpulse",
+  "title": "SwitchPulse — Hub operations",
+  "description": "Mojaloop hub monitoring: transaction failure rate and latency against a measured baseline.",
+  "tags": [
+    "switchpulse",
+    "mojaloop",
+    "track-3",
+    "switchpulse"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "refresh": "10s",
+  "liveNow": false,
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "10s",
+      "30s",
+      "1m",
+      "5m"
+    ]
+  },
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "name": "participant",
+        "label": "Participant",
+        "datasource": {
+          "type": "mysql",
+          "uid": "${DS_MYSQL}"
+        },
+        "query": "SELECT name AS __text, name AS __value FROM participant WHERE name <> 'Hub' AND isActive = 1 ORDER BY name",
+        "definition": "SELECT name AS __text, name AS __value FROM participant WHERE name <> 'Hub' AND isActive = 1 ORDER BY name",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "sort": 1,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "hide": 0
+      }
+    ]
+  },
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "links": [],
+  "panels": [
+    {
+      "type": "row",
+      "id": 1,
+      "title": "Status now — last 5 minutes",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "type": "text",
+      "id": 2,
+      "title": "",
+      "transparent": true,
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 24,
+        "h": 3
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Baseline not captured yet.** Thresholds below are the configured minimums. Run normal load, then `python switchpulse.py baseline`. &nbsp; **Alert when** failure rate > **5.0%** over 5 min, or p95 transfer time > **0.50 s** over 5 min. &nbsp; NO DATA means the feed is missing — not that the hub is healthy."
+      }
+    },
+    {
+      "type": "stat",
+      "id": 3,
+      "title": "Failure rate",
+      "description": "Failed / finished transfers in the last 5 minutes (central ledger). Red above the alert threshold 5.0%.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  100.0 * COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END) / NULLIF(COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('COMMITTED', 'ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END), 0) AS failure_pct\nFROM transferStateChange tsc\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('COMMITTED', 'ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID')",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 5.0
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "timeFrom": "5m",
+      "hideTimeOverride": false
+    },
+    {
+      "type": "stat",
+      "id": 4,
+      "title": "Completed transfers",
+      "description": "Transfers committed in the window (central ledger).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  COUNT(DISTINCT tsc.transferId) AS completed\nFROM transferStateChange tsc\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('COMMITTED')",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "timeFrom": "5m",
+      "hideTimeOverride": false
+    },
+    {
+      "type": "stat",
+      "id": 5,
+      "title": "Failed transfers",
+      "description": "Transfers that ended in a failure state: aborted, rejected, expired or invalid (central ledger).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  COUNT(DISTINCT tsc.transferId) AS failed\nFROM transferStateChange tsc\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID')",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "timeFrom": "5m",
+      "hideTimeOverride": false
+    },
+    {
+      "type": "stat",
+      "id": 6,
+      "title": "p95 transfer time",
+      "description": "End-to-end transfer time (prepare → fulfil notification), successful transfers, last 5 minutes. Red above the alert threshold 0.50 s.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(moja_ml_tx_transfer_bucket{success=\"true\"}[5m])))",
+          "legendFormat": "p95",
+          "range": false,
+          "instant": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "type": "stat",
+      "id": 7,
+      "title": "Latency samples",
+      "description": "Successful transfers measured by Prometheus in the window. 0 or NO DATA = the latency feed is blind.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "A",
+          "expr": "sum(increase(moja_ml_tx_transfer_count{success=\"true\"}[5m]))",
+          "legendFormat": "samples",
+          "range": false,
+          "instant": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "type": "stat",
+      "id": 8,
+      "title": "Last transfer recorded by the hub",
+      "description": "Time of the most recent transfer state change in the central ledger. If this is old while load is running, the failure-rate feed is blind.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 8,
+        "h": 3
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT MAX(createdDate) AS last_state_change FROM transferStateChange",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "dateTimeFromNow",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 9,
+      "title": "Transfer requests received by the hub",
+      "description": "Transfer prepare requests arriving at the hub API (Prometheus). Includes requests that later fail.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 8,
+        "w": 16,
+        "h": 3
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "A",
+          "expr": "sum(rate(moja_ml_transfer_prepare_count[1m]))",
+          "legendFormat": "requests / s",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "id": 10,
+      "title": "Incidents",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 11,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "type": "alertlist",
+      "id": 11,
+      "title": "Active SwitchPulse alerts",
+      "description": "Alerts currently firing or pending for this team.",
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "options": {
+        "viewMode": "list",
+        "groupMode": "default",
+        "groupBy": [],
+        "maxItems": 20,
+        "sortOrder": 1,
+        "dashboardAlerts": false,
+        "alertName": "",
+        "alertInstanceLabelFilter": "{team=\"switchpulse\"}",
+        "datasource": "grafana",
+        "stateFilter": {
+          "firing": true,
+          "pending": true,
+          "noData": true,
+          "normal": false,
+          "error": true,
+          "inactive": false
+        },
+        "folder": null,
+        "showInstances": true
+      }
+    },
+    {
+      "type": "annolist",
+      "id": 12,
+      "title": "Incident and recovery history",
+      "description": "Alert state changes (firing, pending, resolved) for this dashboard's alerts in the selected time range.",
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "options": {
+        "onlyFromThisDashboard": true,
+        "onlyInTimeRange": true,
+        "tags": [],
+        "limit": 30,
+        "showUser": false,
+        "showTime": true,
+        "showTags": false,
+        "navigateToPanel": true,
+        "navigateBefore": "10m",
+        "navigateAfter": "10m"
+      }
+    },
+    {
+      "type": "row",
+      "id": 13,
+      "title": "Event 1 — Transaction failure rate",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 14,
+      "title": "Completed and failed transfers per minute",
+      "description": "Transfers that finished each minute, by outcome (central ledger).",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  $__timeGroupAlias(tsc.createdDate, '1m'),\n  COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('COMMITTED') THEN tsc.transferId END) AS \"Completed\",\n  COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END) AS \"Failed\"\nFROM transferStateChange tsc\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('COMMITTED', 'ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID')\nGROUP BY 1\nORDER BY 1",
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 2,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Completed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 15,
+      "title": "Failure rate per minute vs baseline and threshold",
+      "description": "Failed / finished transfers per minute. The alert uses a 5-minute window and needs at least 10 finished transfers, so single noisy minutes do not alert.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  $__timeGroupAlias(tsc.createdDate, '1m'),\n  100.0 * COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END) / NULLIF(COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('COMMITTED', 'ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END), 0) AS \"Failure %\",\n  5.000 AS \"Alert threshold\"\nFROM transferStateChange tsc\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('COMMITTED', 'ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID')\nGROUP BY 1\nORDER BY 1",
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "percent",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Baseline"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Alert threshold"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "table",
+      "id": 16,
+      "title": "Failure rate by corridor (payer → payee)",
+      "description": "Which payer → payee pairs are failing, in the selected time range.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 29,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  pa.name AS payer,\n  pb.name AS payee,\n  COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('COMMITTED') THEN tsc.transferId END) AS completed,\n  COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END) AS failed,\n  100.0 * COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END) / NULLIF(COUNT(DISTINCT CASE WHEN tsc.transferStateId IN ('COMMITTED', 'ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID') THEN tsc.transferId END), 0) AS failure_pct\nFROM transferStateChange tsc\nJOIN transferParticipant tpa ON tpa.transferId = tsc.transferId\nJOIN transferParticipantRoleType ra ON ra.transferParticipantRoleTypeId = tpa.transferParticipantRoleTypeId AND ra.name = 'PAYER_DFSP'\nJOIN participantCurrency pca ON pca.participantCurrencyId = tpa.participantCurrencyId\nJOIN participant pa ON pa.participantId = pca.participantId\nJOIN transferParticipant tpb ON tpb.transferId = tsc.transferId\nJOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId AND rb.name = 'PAYEE_DFSP'\nJOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId\nJOIN participant pb ON pb.participantId = pcb.participantId\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('COMMITTED', 'ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID')\nGROUP BY pa.name, pb.name\nORDER BY failure_pct DESC",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failure_pct"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Failure %"
+              },
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 5.0
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "type": "table",
+      "id": 17,
+      "title": "Failures by error code",
+      "description": "Mojaloop error codes behind the failures (e.g. 4001 payer insufficient liquidity, 3303 transfer expired, 5xxx payee errors). Code 0 = no error record.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 29,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  COALESCE(te.errorCode, 0) AS error_code,\n  COALESCE(MAX(te.errorDescription), MAX(tsc.reason), 'no error record') AS description,\n  COUNT(DISTINCT tsc.transferId) AS transfers,\n  COUNT(DISTINCT pa.name) AS payers,\n  COUNT(DISTINCT pb.name) AS payees\nFROM transferStateChange tsc\nJOIN transferParticipant tpa ON tpa.transferId = tsc.transferId\nJOIN transferParticipantRoleType ra ON ra.transferParticipantRoleTypeId = tpa.transferParticipantRoleTypeId AND ra.name = 'PAYER_DFSP'\nJOIN participantCurrency pca ON pca.participantCurrencyId = tpa.participantCurrencyId\nJOIN participant pa ON pa.participantId = pca.participantId\nJOIN transferParticipant tpb ON tpb.transferId = tsc.transferId\nJOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId AND rb.name = 'PAYEE_DFSP'\nJOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId\nJOIN participant pb ON pb.participantId = pcb.participantId\nLEFT JOIN transferError te ON te.transferId = tsc.transferId\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID')\nGROUP BY COALESCE(te.errorCode, 0)\nORDER BY transfers DESC",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 18,
+      "title": "Hub processing errors by phase",
+      "description": "Errors inside hub services (Prometheus, success=\"false\"). Business rejections such as 4001 are NOT counted here: they appear in the ledger panels above. Errors here and not above = hub-side fault.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 24,
+        "h": 6
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "A",
+          "expr": "label_replace(sum(rate(moja_ing_getPartiesByTypeAndID_count{success=\"false\"}[1m])), \"phase\", \"discovery\", \"\", \"\")\nor label_replace(sum(rate(moja_quotes_post_count{success=\"false\"}[1m])), \"phase\", \"agreement\", \"\", \"\")\nor label_replace(sum(rate(moja_ml_tx_transfer_prepare_count{success=\"false\"}[1m])), \"phase\", \"transfer_prepare\", \"\", \"\")\nor label_replace(sum(rate(moja_transfer_position_count{success=\"false\"}[1m])), \"phase\", \"ledger_position\", \"\", \"\")\nor label_replace(sum(rate(moja_ml_tx_transfer_fulfil_count{success=\"false\"}[1m])), \"phase\", \"transfer_fulfil\", \"\", \"\")",
+          "legendFormat": "{{phase}}",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "table",
+      "id": 19,
+      "title": "Affected transactions (failed)",
+      "description": "Every failed transfer in the time range, with payer, payee, amount and error. Filter with the Participant selector.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  tsc.createdDate AS time,\n  tsc.transferId AS transfer_id,\n  pa.name AS payer,\n  pb.name AS payee,\n  t.amount AS amount,\n  t.currencyId AS currency,\n  tsc.transferStateId AS state,\n  te.errorCode AS error_code,\n  COALESCE(te.errorDescription, tsc.reason) AS reason\nFROM transferStateChange tsc\nJOIN transfer t ON t.transferId = tsc.transferId\nJOIN transferParticipant tpa ON tpa.transferId = tsc.transferId\nJOIN transferParticipantRoleType ra ON ra.transferParticipantRoleTypeId = tpa.transferParticipantRoleTypeId AND ra.name = 'PAYER_DFSP'\nJOIN participantCurrency pca ON pca.participantCurrencyId = tpa.participantCurrencyId\nJOIN participant pa ON pa.participantId = pca.participantId\nJOIN transferParticipant tpb ON tpb.transferId = tsc.transferId\nJOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId AND rb.name = 'PAYEE_DFSP'\nJOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId\nJOIN participant pb ON pb.participantId = pcb.participantId\nLEFT JOIN transferError te ON te.transferId = tsc.transferId\nWHERE $__timeFilter(tsc.createdDate)\n  AND tsc.transferStateId IN ('ABORTED_REJECTED', 'ABORTED_ERROR', 'EXPIRED_PREPARED', 'EXPIRED_RESERVED', 'FAILED', 'INVALID')\n  AND (pa.name REGEXP '^${participant:regex}$' OR pb.name REGEXP '^${participant:regex}$')\nORDER BY tsc.createdDate DESC\nLIMIT 500",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": [
+          {
+            "displayName": "time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "type": "row",
+      "id": 20,
+      "title": "Event 2 — Transaction latency",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 52,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 21,
+      "title": "Transfer time vs baseline and threshold",
+      "description": "End-to-end transfer time of successful transfers. Mojaloop histogram buckets are 0.01, 0.05, 0.1, 0.5, 1, 2 and 5 s: values are interpolated between buckets and cannot show more than 5 s.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 53,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(moja_ml_tx_transfer_bucket{success=\"true\"}[2m])))",
+          "legendFormat": "p95 now",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(moja_ml_tx_transfer_bucket{success=\"true\"}[2m])))",
+          "legendFormat": "p50 now",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "D",
+          "expr": "vector(0.5000)",
+          "legendFormat": "Alert threshold",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Alert threshold"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "text",
+      "id": 22,
+      "title": "Slowdown by phase (× its own baseline)",
+      "gridPos": {
+        "x": 12,
+        "y": 53,
+        "w": 12,
+        "h": 8
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**No baseline captured yet.**\n\nRun normal load, then `python switchpulse.py baseline` and `render`/`deploy` again. This panel will then show how many times slower each phase is than normal, pointing to the probable source of a latency increase."
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 23,
+      "title": "Time spent per phase",
+      "description": "Average seconds per phase: discovery (party lookup), agreement (quote), transfer prepare, ledger position, transfer fulfil.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 61,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "A",
+          "expr": "label_replace((sum(rate(moja_ing_getPartiesByTypeAndID_sum[2m])) / sum(rate(moja_ing_getPartiesByTypeAndID_count[2m]))), \"phase\", \"discovery\", \"\", \"\")\nor label_replace((sum(rate(moja_quotes_post_sum[2m])) / sum(rate(moja_quotes_post_count[2m]))), \"phase\", \"agreement\", \"\", \"\")\nor label_replace((sum(rate(moja_ml_tx_transfer_prepare_sum[2m])) / sum(rate(moja_ml_tx_transfer_prepare_count[2m]))), \"phase\", \"transfer_prepare\", \"\", \"\")\nor label_replace((sum(rate(moja_transfer_position_sum[2m])) / sum(rate(moja_transfer_position_count[2m]))), \"phase\", \"ledger_position\", \"\", \"\")\nor label_replace((sum(rate(moja_ml_tx_transfer_fulfil_sum[2m])) / sum(rate(moja_ml_tx_transfer_fulfil_count[2m]))), \"phase\", \"transfer_fulfil\", \"\", \"\")",
+          "legendFormat": "{{phase}}",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 24,
+      "title": "DFSP response time to hub callbacks",
+      "description": "Average time each DFSP takes to accept a callback from the hub (label dest). Identifies a slow participant.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 61,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "A",
+          "expr": "(sum by (dest)(rate(moja_ml_notification_event_delivery_sum[2m])) / sum by (dest)(rate(moja_ml_notification_event_delivery_count[2m])))",
+          "legendFormat": "{{dest}}",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA",
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "table",
+      "id": 25,
+      "title": "Transfer duration by corridor (ledger, 1-second resolution)",
+      "description": "Cross-check from the central ledger: time from RECEIVED_PREPARE to COMMITTED. The ledger stores whole seconds, so use it for multi-second delays only. 'slow_transfers' = transfers of 3 s or more.",
+      "datasource": {
+        "type": "mysql",
+        "uid": "${DS_MYSQL}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 69,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "mysql",
+            "uid": "${DS_MYSQL}"
+          },
+          "refId": "A",
+          "rawSql": "SELECT\n  pa.name AS payer,\n  pb.name AS payee,\n  COUNT(*) AS transfers,\n  AVG(d.secs) AS avg_seconds,\n  MAX(d.secs) AS max_seconds,\n  SUM(CASE WHEN d.secs >= 3 THEN 1 ELSE 0 END) AS slow_transfers\nFROM (\n  SELECT tsc.transferId AS transferId,\n         TIMESTAMPDIFF(SECOND, MIN(rp.createdDate), MAX(tsc.createdDate)) AS secs\n  FROM transferStateChange tsc\n  JOIN transferStateChange rp ON rp.transferId = tsc.transferId AND rp.transferStateId = 'RECEIVED_PREPARE'\n  WHERE $__timeFilter(tsc.createdDate)\n    AND tsc.transferStateId = 'COMMITTED'\n  GROUP BY tsc.transferId\n) d\nJOIN transferParticipant tpa ON tpa.transferId = d.transferId\nJOIN transferParticipantRoleType ra ON ra.transferParticipantRoleTypeId = tpa.transferParticipantRoleTypeId AND ra.name = 'PAYER_DFSP'\nJOIN participantCurrency pca ON pca.participantCurrencyId = tpa.participantCurrencyId\nJOIN participant pa ON pa.participantId = pca.participantId\nJOIN transferParticipant tpb ON tpb.transferId = d.transferId\nJOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId AND rb.name = 'PAYEE_DFSP'\nJOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId\nJOIN participant pb ON pb.participantId = pcb.participantId\nGROUP BY pa.name, pb.name\nORDER BY avg_seconds DESC",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "NO DATA"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "avg_seconds"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max_seconds"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    }
+  ],
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus scraping the Mojaloop services",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    },
+    {
+      "name": "DS_MYSQL",
+      "label": "Central ledger (MySQL)",
+      "description": "Read-only MySQL on central_ledger",
+      "type": "datasource",
+      "pluginId": "mysql",
+      "pluginName": "MySQL"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "10.4.0"
+    },
+    {
+      "type": "datasource",
+      "id": "prometheus",
+      "name": "Prometheus",
+      "version": "1.0.0"
+    },
+    {
+      "type": "datasource",
+      "id": "mysql",
+      "name": "MySQL",
+      "version": "1.0.0"
+    }
+  ]
+}

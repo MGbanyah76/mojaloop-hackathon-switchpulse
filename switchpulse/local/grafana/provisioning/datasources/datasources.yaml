@@ -1,0 +1,22 @@
+# Local Grafana only. UIDs match config/local.yaml.
+apiVersion: 1
+datasources:
+  - name: Prometheus (sandbox)
+    uid: hub-prometheus
+    type: prometheus
+    access: proxy
+    url: $PROMETHEUS_URL
+    isDefault: true
+    jsonData:
+      timeInterval: 15s
+
+  - name: Central ledger (read-only)
+    uid: hub-mysql
+    type: mysql
+    url: $MYSQL_HOST
+    user: $MYSQL_USER
+    jsonData:
+      database: central_ledger
+      maxOpenConns: 5
+    secureJsonData:
+      password: $MYSQL_PASSWORD

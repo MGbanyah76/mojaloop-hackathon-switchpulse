@@ -1,0 +1,90 @@
+# SwitchPulse configuration. Change behaviour here, not in code.
+# After editing:  python switchpulse.py render   (and deploy, to push to Grafana)
+
+# Short unique team id. Used in the dashboard UID, folder, alert labels and rule
+# UIDs so that teams sharing one Grafana never overwrite each other.
+team: switchpulse
+
+grafana:
+  folder: SwitchPulse
+  # Data source UIDs on the target Grafana. Run `python switchpulse.py check`
+  # to list the data sources and their UIDs, then paste them here.
+  prometheus_uid: CHANGE_ME
+  mysql_uid: CHANGE_ME
+  # Contact point that receives SwitchPulse alerts (created by `deploy`).
+  contact_point:
+    name: switchpulse-support
+    type: webhook            # webhook | email | slack
+    # The address/URL is read from the environment, never stored here:
+    #   webhook -> ALERT_WEBHOOK_URL, email -> ALERT_EMAIL_ADDRESSES, slack -> ALERT_SLACK_URL
+
+# Mojaloop metric names. They differ between Mojaloop versions and deployments
+# (Helm uses prefix "moja_", source defaults use "moja_ml_", "moja_cl_", ...).
+# `python switchpulse.py check` shows which ones exist on your Prometheus.
+metrics:
+  # end-to-end transfer time histogram (ml-api-adapter notification handler)
+  transfer_e2e: moja_ml_tx_transfer
+  # per-phase histograms used to locate the probable source of latency
+  phases:
+    discovery: moja_ing_getPartiesByTypeAndID        # account-lookup-service, GET /parties
+    agreement: moja_quotes_post                       # quoting-service, POST /quotes
+    transfer_prepare: moja_ml_tx_transfer_prepare     # prepare leg (payer -> hub -> payee)
+    ledger_position: moja_transfer_position           # central-ledger position handler
+    transfer_fulfil: moja_ml_tx_transfer_fulfil       # fulfil leg (payee -> hub -> payer)
+  # hub -> DFSP callback delivery, labelled by destination DFSP (label `dest`)
+  callback_delivery: moja_ml_notification_event_delivery
+  # transfer requests received by the hub API (volume)
+  transfer_requests: moja_ml_transfer_prepare
+
+# Baseline: normal behaviour measured from real sandbox traffic.
+baseline:
+  observation_minutes: 20        # length of the normal-load window to measure
+  min_completed_transfers: 50    # refuse to save a baseline with less traffic than this
+  file: config/baseline.yaml     # written by `python switchpulse.py baseline`
+
+# Event 1: increasing transaction failure rate (source: central_ledger database)
+failure_rate:
+  window_minutes: 5              # evaluation window
+  # Alert when failure % > max(min_threshold_pct, baseline % + margin_pct)
+  min_threshold_pct: 5
+  margin_pct: 5
+  min_completed_in_window: 10    # ignore windows with too little traffic to judge
+  corridor_min_completed: 5      # same, per payer -> payee corridor
+  pending_for: 1m                # condition must hold this long before alerting
+
+# Event 2: increasing transaction latency (source: Prometheus histograms)
+latency:
+  window_minutes: 5
+  quantile: 0.95
+  # Alert when p95 > max(min_threshold_seconds, baseline p95 x factor)
+  factor: 2.0
+  min_threshold_seconds: 0.5
+  # A phase / DFSP is flagged as the probable source when it is this many
+  # times slower than its own baseline AND slower than phase_min_seconds.
+  phase_factor: 2.0
+  phase_min_seconds: 0.05
+  # Database cross-check (1-second resolution): transfers slower than this are listed
+  slow_transfer_seconds: 3
+  pending_for: 1m
+
+# Monitoring blind: raise an alert when no data arrives while traffic is expected.
+blind:
+  no_transfers_minutes: 10
+  pending_for: 2m
+
+# Mojaloop transfer states (central-ledger seeds/transferState.js).
+# SETTLED is deliberately not a success state: it is written at settlement time,
+# long after the transfer, and would add old transfers to the current window.
+states:
+  success: [COMMITTED]
+  failure: [ABORTED_REJECTED, ABORTED_ERROR, EXPIRED_PREPARED, EXPIRED_RESERVED, FAILED, INVALID]
+
+# Test traffic (tools/loadgen.py). Values that identify sandbox parties are read
+# from the environment (see .env.example) so they are not committed.
+load:
+  rate_per_second: 1.0
+  max_rate_per_second: 2.0       # safety cap for the shared sandbox
+  currency: USD
+  amount: "10"
+  failure_amount: "123"          # mojaloop-simulator example rule: payee rejects with 4001
+  request_timeout_seconds: 60
