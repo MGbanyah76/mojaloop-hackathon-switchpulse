@@ -75,6 +75,18 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
+## Challenge 2: Participant Watch
+
+Participant Watch extends the same CLI and dashboard:
+
+- `participant_watch.source: ledger_db` uses the central-ledger tables and existing MySQL data source.
+- `participant_watch.source: admin_api` selects the brief-aligned collector path; credentials use `SWITCHPULSE_ADMIN_API_TOKEN`.
+- Liquidity uses position + reserved position versus the lower effective limit (NDC or settlement liquidity cover).
+- Responsiveness combines callback failures and the latest `RESERVED` state per payee.
+- `python switchpulse.py incident --participant <DFSP>` includes affected stuck, expired and aborted transfers.
+
+The ledger database is the working path. The existing hub exporter remains optional and has environment-only bearer authentication support. Live participant fault tests require written facilitator approval.
+
 ## Commands
 
 | Command | What it does | Changes anything? |

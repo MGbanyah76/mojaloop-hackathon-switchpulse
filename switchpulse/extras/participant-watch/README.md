@@ -2,4 +2,4 @@
 
 Kept from the original kit for a possible later extension (Track 3 option 2: liquidity warnings). Not started or deployed by SwitchPulse.
 
-`hub-exporter/exporter.py` polls the central-ledger admin API (`/participants/{name}/positions` and `/limits`) and publishes `hub_participant_position` and `hub_participant_ndc` for Prometheus. Tested only against a mock API. Before using it, move the auth header to an environment variable, and have the facilitators add it as a scrape target.
+`hub-exporter/exporter.py` polls the central-ledger admin API for participants, accounts and limits, publishing position, reserved, NDC, settlement cover, effective limit and utilisation metrics. Authentication is read only from `SWITCHPULSE_ADMIN_API_TOKEN`; it has never been tested against live sandbox credentials. Facilitators must provide the API URL and scrape access before it is enabled.

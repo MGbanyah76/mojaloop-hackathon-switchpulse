@@ -175,6 +175,8 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
     res = gf.query(queries, start=end - 60, end=end)
     led = gf.query([{"refId": "L", "datasource": sql_ds, "format": "table",
                      "rawSql": sql.failure_summary("$__timeFilter(tsc.createdDate)")}], start=start, end=end)
+    pwled = gf.query([{"refId": "PW", "datasource": sql_ds, "format": "table",
+                       "rawSql": sql.participant_liquidity()}], start=start, end=end)
     r = (frame_rows(led.get("L")) or [{}])[0]
     completed, failed = int(r.get("completed") or 0), int(r.get("failed") or 0)
     finished = completed + failed
@@ -188,6 +190,18 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
         "callback_avg_seconds_by_dfsp": {k.replace("dest=", ""): round(v, 6) for k, v in frame_series(res.get("CBD")).items()},
         "phase_avg_seconds": {p: frame_scalar(res.get(f"PH_{p}")) for p in cfg["metrics"]["phases"]},
     }
+    participant_baselines = {}
+    for row in frame_rows(pwled.get("PW")):
+        participant = row.get("participant")
+        if participant:
+            participant_baselines.setdefault(participant, {})[row.get("currency") or ""] = {
+                "normal_utilisation_pct": row.get("utilisation_pct"),
+                "normal_stuck_count": 0,
+                "normal_callback_response_seconds": None,
+                "normal_callback_failure_pct": 0,
+                "position_change_rate_per_minute": None,
+            }
+    values["participant_watch"] = participant_baselines
     problems = []
     if finished < int(b["min_completed_transfers"]):
         problems.append(f"only {finished} finished transfers in the window (need {b['min_completed_transfers']})")
@@ -263,7 +277,7 @@ def deploy(cfg, gf, dry_run=False, out=print):
 
 
 # ==================================================================== incident
-def incident(cfg, gf, minutes=15, out=print):
+def incident(cfg, gf, minutes=15, participant=None, out=print):
     """Ticket text listing the affected scope over the last N minutes."""
     sql_ds = {"type": "mysql", "uid": cfg["grafana"]["mysql_uid"]}
     sql = Sql(cfg["states"])
@@ -272,7 +286,10 @@ def incident(cfg, gf, minutes=15, out=print):
         {"refId": "S", "datasource": sql_ds, "format": "table", "rawSql": sql.failure_summary(w)},
         {"refId": "C", "datasource": sql_ds, "format": "table", "rawSql": sql.failure_by_corridor(w)},
         {"refId": "E", "datasource": sql_ds, "format": "table", "rawSql": sql.failures_by_error(w)},
-        {"refId": "T", "datasource": sql_ds, "format": "table", "rawSql": sql.affected_transfers(w, limit=50)},
+        {"refId": "T", "datasource": sql_ds, "format": "table",
+         "rawSql": sql.affected_transfers(w, participant_filter=participant, limit=50)},
+        {"refId": "PW", "datasource": sql_ds, "format": "table",
+         "rawSql": sql.participant_affected_transfers(w, participant, 100)},
         {"refId": "D", "datasource": sql_ds, "format": "table",
          "rawSql": sql.durations_by_corridor(w, cfg["latency"]["slow_transfer_seconds"])}])
     s = (frame_rows(res.get("S")) or [{}])[0]
@@ -295,6 +312,12 @@ def incident(cfg, gf, minutes=15, out=print):
     for r in frame_rows(res.get("T")):
         lines.append(f"| {r.get('transfer_id')} | {r.get('payer')} | {r.get('payee')} | {r.get('amount')} {r.get('currency')} "
                      f"| {r.get('state')} | {r.get('error_code')} {r.get('reason') or ''} |")
+    if participant:
+        lines += ["", f"## Participant Watch — DFSP: {participant}", "",
+                  "| transfer id | role | amount | state | error | age s |", "|---|---|---|---|---|---|"]
+        for r in frame_rows(res.get("PW")):
+            lines.append(f"| {r.get('transfer_id')} | {r.get('role')} | {r.get('amount')} {r.get('currency')} "
+                         f"| {r.get('state')} | {r.get('error_code') or r.get('error') or ''} | {r.get('age_seconds') or ''} |")
     text = "\n".join(lines) + "\n"
     out(text)
     return text

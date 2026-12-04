@@ -28,6 +28,12 @@ flowchart LR
 
 SwitchPulse adds no service to the sandbox. It reads through Grafana's existing data sources and writes only its own folder, dashboard, contact point and rules (via the Grafana API).
 
+## Participant Watch architecture decision
+
+For Challenge 2, **ledger_db is the working source**: it uses the existing read-only central-ledger MySQL data source and needs no extra infrastructure. It reads position, reserved position, NDC, settlement accounts and the latest transfer state.
+
+The central-ledger admin API collector (`extras/participant-watch/hub-exporter`) is the brief-aligned **admin_api** option. It publishes position, reserved, settlement cover, effective limit and utilisation metrics; `SWITCHPULSE_ADMIN_API_TOKEN` supplies authentication. It remains optional until facilitators provide a reachable API URL and a Prometheus scrape path.
+
 ## Data flow
 
 1. **Collection** — Mojaloop services already expose Prometheus metrics, and central-ledger already records every transfer state change in MySQL. SwitchPulse uses both as they are.

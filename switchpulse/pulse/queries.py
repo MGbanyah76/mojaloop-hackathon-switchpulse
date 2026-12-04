@@ -192,7 +192,8 @@ WHERE {time_filter}
                 "(SELECT MAX(createdDate) FROM transferStateChange) AS last_state_change")
 
     REQUIRED_TABLES = ["transferStateChange", "transferError", "transferParticipant",
-                       "transferParticipantRoleType", "participantCurrency", "participant", "transfer"]
+                       "transferParticipantRoleType", "participantCurrency", "participant", "transfer",
+                       "participantPosition", "participantLimit", "participantLimitType", "ledgerAccountType"]
 
     @classmethod
     def tables_present(cls):
@@ -202,6 +203,129 @@ WHERE {time_filter}
     @staticmethod
     def participants():
         return "SELECT name AS __text, name AS __value FROM participant WHERE name <> 'Hub' AND isActive = 1 ORDER BY name"
+
+    # ---- Challenge 2: participant liquidity -------------------------------
+    @staticmethod
+    def participant_liquidity(time_filter=None):
+        return """SELECT
+  p.name AS participant, pc.currencyId AS currency,
+  pp.value AS position_value, COALESCE(pp.reservedValue, 0) AS reserved_value,
+  COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0) AS effective_position,
+  ndc.value AS ndc,
+  CASE WHEN sa.value IS NULL THEN NULL ELSE -1 * sa.value END AS liquidity_cover,
+  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL
+       ELSE LEAST(ndc.value, -1 * sa.value) END AS effective_limit,
+  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN 'NO_DATA'
+       WHEN ndc.value <= -1 * sa.value THEN 'NET_DEBIT_CAP'
+       ELSE 'SETTLEMENT' END AS binding_limit,
+  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL
+       ELSE LEAST(ndc.value, -1 * sa.value) -
+            (COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0)) END AS headroom,
+  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL
+       ELSE 100.0 * (COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0)) /
+            NULLIF(LEAST(ndc.value, -1 * sa.value), 0) END AS utilisation_pct,
+  pp.changedDate AS changed_date
+FROM participant p
+JOIN participantCurrency pc ON pc.participantId = p.participantId
+JOIN ledgerAccountType poslat ON poslat.ledgerAccountTypeId = pc.ledgerAccountTypeId
+  AND poslat.name = 'POSITION'
+LEFT JOIN participantPosition pp ON pp.participantCurrencyId = pc.participantCurrencyId
+LEFT JOIN participantLimitType plt ON plt.name = 'NET_DEBIT_CAP'
+LEFT JOIN participantLimit ndc ON ndc.participantCurrencyId = pc.participantCurrencyId
+  AND ndc.participantLimitTypeId = plt.participantLimitTypeId
+LEFT JOIN participantPosition sa ON sa.participantCurrencyId = (
+  SELECT spc.participantCurrencyId
+  FROM participantCurrency spc
+  JOIN ledgerAccountType setlat ON setlat.ledgerAccountTypeId = spc.ledgerAccountTypeId
+  WHERE spc.participantId = p.participantId
+    AND spc.currencyId = pc.currencyId
+    AND setlat.name = 'SETTLEMENT'
+  LIMIT 1
+)
+WHERE p.name <> 'Hub' AND p.isActive = 1"""
+
+    @staticmethod
+    def participant_stuck(time_filter, stuck_seconds, participant_filter=None):
+        pf = "\n  AND pb.name = '" + participant_filter.replace("'", "''") + "'" if participant_filter else ""
+        return f"""SELECT
+  pb.name AS payee,
+  COUNT(DISTINCT s.transferId) AS stuck_transfers
+FROM (
+  SELECT transferId, transferStateId, createdDate
+  FROM transferStateChange s1
+  WHERE transferStateChangeId = (
+    SELECT MAX(s2.transferStateChangeId)
+    FROM transferStateChange s2
+    WHERE s2.transferId = s1.transferId
+  )
+) s
+JOIN transferParticipant tpb ON tpb.transferId = s.transferId
+JOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId
+  AND rb.name = 'PAYEE_DFSP'
+JOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId
+JOIN participant pb ON pb.participantId = pcb.participantId
+WHERE s.transferStateId = 'RESERVED'
+  AND s.createdDate <= NOW() - INTERVAL {int(stuck_seconds)} SECOND{pf}
+GROUP BY pb.name
+ORDER BY stuck_transfers DESC"""
+
+    @staticmethod
+    def participant_expiries(time_filter, participant_filter=None):
+        pf = "\n  AND pb.name = '" + participant_filter.replace("'", "''") + "'" if participant_filter else ""
+        return f"""SELECT pb.name AS payee, COUNT(DISTINCT s.transferId) AS expiries
+FROM transferStateChange s
+JOIN transferParticipant tpb ON tpb.transferId = s.transferId
+JOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId
+  AND rb.name = 'PAYEE_DFSP'
+JOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId
+JOIN participant pb ON pb.participantId = pcb.participantId
+LEFT JOIN transferError te ON te.transferId = s.transferId
+WHERE {time_filter}
+  AND s.transferStateId IN ('EXPIRED_RESERVED', 'EXPIRED_PREPARED')
+  AND COALESCE(te.errorCode, 0) IN (0, 3303){pf}
+GROUP BY pb.name
+ORDER BY expiries DESC"""
+
+    @staticmethod
+    def participant_affected_transfers(time_filter, participant=None, limit=100):
+        pf = ""
+        if participant:
+            safe = participant.replace("'", "''")
+            if participant.startswith("^"):
+                pf = f"\n  AND (pa.name REGEXP '{safe}' OR pb.name REGEXP '{safe}')"
+            else:
+                pf = f"\n  AND (pa.name = '{safe}' OR pb.name = '{safe}')"
+        return f"""SELECT
+  s.transferId AS transfer_id,
+  CASE WHEN pa.name = '{(participant or '').replace("'", "''")}' THEN 'payer' ELSE 'payee' END AS role,
+  t.amount AS amount, t.currencyId AS currency,
+  s.transferStateId AS state, te.errorCode AS error_code,
+  TIMESTAMPDIFF(SECOND, s.createdDate, NOW()) AS age_seconds
+FROM (
+  SELECT transferId, transferStateId, createdDate
+  FROM transferStateChange s1
+  WHERE transferStateChangeId = (
+    SELECT MAX(s2.transferStateChangeId)
+    FROM transferStateChange s2
+    WHERE s2.transferId = s1.transferId
+  )
+) s
+JOIN transfer t ON t.transferId = s.transferId
+JOIN transferParticipant tpa ON tpa.transferId = s.transferId
+JOIN transferParticipantRoleType ra ON ra.transferParticipantRoleTypeId = tpa.transferParticipantRoleTypeId
+  AND ra.name = 'PAYER_DFSP'
+JOIN participantCurrency pca ON pca.participantCurrencyId = tpa.participantCurrencyId
+JOIN participant pa ON pa.participantId = pca.participantId
+JOIN transferParticipant tpb ON tpb.transferId = s.transferId
+JOIN transferParticipantRoleType rb ON rb.transferParticipantRoleTypeId = tpb.transferParticipantRoleTypeId
+  AND rb.name = 'PAYEE_DFSP'
+JOIN participantCurrency pcb ON pcb.participantCurrencyId = tpb.participantCurrencyId
+JOIN participant pb ON pb.participantId = pcb.participantId
+LEFT JOIN transferError te ON te.transferId = s.transferId
+WHERE s.createdDate >= NOW() - INTERVAL 60 MINUTE
+  AND s.transferStateId IN ('RESERVED', 'EXPIRED_RESERVED', 'EXPIRED_PREPARED', 'ABORTED_REJECTED', 'ABORTED_ERROR'){pf}
+ORDER BY s.createdDate DESC
+LIMIT {int(limit)}"""
 
 
 class Prom:

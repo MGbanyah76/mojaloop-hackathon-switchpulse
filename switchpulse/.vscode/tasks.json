@@ -1,0 +1,35 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "SwitchPulse: check local",
+      "type": "shell",
+      "command": "python switchpulse.py --profile local --env-file .env.local check",
+      "problemMatcher": []
+    },
+    {
+      "label": "SwitchPulse: render",
+      "type": "shell",
+      "command": "python switchpulse.py --profile local --env-file .env.local render",
+      "problemMatcher": []
+    },
+    {
+      "label": "SwitchPulse: deploy dry-run",
+      "type": "shell",
+      "command": "python switchpulse.py --profile local --env-file .env.local deploy --dry-run",
+      "problemMatcher": []
+    },
+    {
+      "label": "SwitchPulse: deploy local",
+      "type": "shell",
+      "command": "python switchpulse.py --profile local --env-file .env.local deploy",
+      "problemMatcher": []
+    },
+    {
+      "label": "SwitchPulse: incident for participant",
+      "type": "shell",
+      "command": "python switchpulse.py --profile local --env-file .env.local incident --participant testfsp1 --minutes 15",
+      "problemMatcher": []
+    }
+  ]
+}

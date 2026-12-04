@@ -106,6 +106,44 @@ def test_affected_transfers_lists_only_failures_and_filters_participant(sql):
     assert len(rows) == 2
 
 
+def test_participant_liquidity_effective_limit_and_reserved(sql):
+    db = LedgerDB()
+    db.set_participant_liquidity("payeefsp", position=60, reserved=10, ndc=100,
+                                 settlement_value=-120)
+    row = db.run_mysql(sql.participant_liquidity())[0]
+    assert row["effective_position"] == 70
+    assert row["liquidity_cover"] == 120
+    assert row["effective_limit"] == 100
+    assert row["binding_limit"] == "NET_DEBIT_CAP"
+    assert row["headroom"] == 30
+    assert row["utilisation_pct"] == pytest.approx(70.0)
+
+
+def test_participant_missing_ndc_or_settlement_is_no_data(sql):
+    db = LedgerDB()
+    db.set_participant_liquidity("payerfsp", position=40, reserved=5, ndc=None,
+                                 settlement_value=0)
+    row = db.run_mysql(sql.participant_liquidity())[0]
+    assert row["binding_limit"] == "NO_DATA"
+    assert row["effective_limit"] is None
+    assert row["headroom"] is None
+    assert row["utilisation_pct"] is None
+
+
+def test_stuck_reserved_and_affected_participant(sql):
+    db = LedgerDB()
+    db.add("stuck", "payerfsp", "payeefsp", T(180), "inflight")
+    rows = db.run_mysql(sql.participant_stuck(Sql.window(5), stuck_seconds=60))
+    assert rows == [{"payee": "payeefsp", "stuck_transfers": 1}]
+    affected = db.run_mysql(sql.participant_affected_transfers(Sql.window(5), "payeefsp"))
+    assert [r["transfer_id"] for r in affected] == ["stuck"]
+    assert affected[0]["role"] == "payee"
+
+    db.add("done", "payerfsp", "payeefsp", T(30), "committed")
+    rows = db.run_mysql(sql.participant_stuck(Sql.window(5), stuck_seconds=60))
+    assert rows == [{"payee": "payeefsp", "stuck_transfers": 1}]
+
+
 def test_durations_by_corridor(sql):
     db = LedgerDB()
     db.add("q1", "a", "b", T(100), "committed", secs=1)

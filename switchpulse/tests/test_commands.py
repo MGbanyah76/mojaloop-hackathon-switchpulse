@@ -114,7 +114,7 @@ def test_deploy_creates_everything_and_is_idempotent(tmp_path, grafana, monkeypa
     assert "team4-switchpulse" in grafana.dashboards
     cp = grafana.contact_points["team4-sp-cp"]
     assert cp["settings"]["url"] == "https://hooks.example/abc"
-    assert len(grafana.rules) == 5                                   # no baseline yet: no phase / DFSP rules
+    assert len(grafana.rules) == 10                                  # Challenge 1 + Challenge 2 rules
     assert grafana.group_intervals == {"team4-switchpulse-folder/rule-groups/switchpulse-team4": 30}
     assert not grafana.policies_touched
     prov = [h for (m, p, h) in grafana.calls if p.startswith("/api/v1/provisioning") and m in ("POST", "PUT")]
@@ -122,11 +122,11 @@ def test_deploy_creates_everything_and_is_idempotent(tmp_path, grafana, monkeypa
     # second deploy with a baseline: rules updated, new ones added, nothing duplicated
     baseline(cfg, gf, end=END, out=lambda *_: None)
     deploy(Config(cfg.d, ROOT), gf, out=lambda *_: None)
-    assert len(grafana.rules) == 7
+    assert len(grafana.rules) == 12
     # if a rule is no longer generated it is removed (here: drop the baseline again)
     os.remove(tmp_path / "baseline.yaml")
     deploy(Config(cfg.d, ROOT), gf, out=lambda *_: None)
-    assert len(grafana.rules) == 5
+    assert len(grafana.rules) == 10
 
 
 def test_deploy_refuses_without_secret_or_uids(tmp_path, grafana, monkeypatch):

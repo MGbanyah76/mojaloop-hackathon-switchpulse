@@ -67,3 +67,15 @@ Keep the delay well below the transfer expiry (default 60 s) and below 5 s, the 
 | B run 2 | | | | | | |
 
 Evidence to save in `evidence/`: the load CSV (`load-log.csv`, client-side view), screenshots of the dashboard at baseline, at detection and after recovery, the webhook payloads (firing and resolved), and `incident-A.md`.
+
+## 6. Test C — participant liquidity (live, approval required)
+
+Not run until the facilitators provide written approval for the fault/load procedure and identify the team's controlled payer DFSP.
+
+Expected evidence: warning and critical alerts precede the first `4001`/`4200` final rejection, the ledger timestamp proves the ordering, alerts name participant/currency/binding limit/headroom, and resolved alerts appear after recovery.
+
+## 7. Test D — participant stops responding (live, approval required)
+
+Not run until the facilitators identify the team's controlled payee DFSP and approve one of the controlled fault methods.
+
+Expected evidence: the not-responding alert names the DFSP, lists affected transfer IDs, and resolves after the payee recovers. `python switchpulse.py incident --participant <DFSP>` must reproduce the affected scope.

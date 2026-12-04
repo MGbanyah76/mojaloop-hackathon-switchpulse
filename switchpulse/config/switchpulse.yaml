@@ -79,6 +79,30 @@ states:
   success: [COMMITTED]
   failure: [ABORTED_REJECTED, ABORTED_ERROR, EXPIRED_PREPARED, EXPIRED_RESERVED, FAILED, INVALID]
 
+# Challenge 2: Participant Watch
+participant_watch:
+  source: ledger_db
+  participants: []
+  currencies: [USD]
+  warning_pct: 75
+  critical_pct: 90
+  min_headroom_amount: null
+  forecast_window_minutes: 20
+  time_to_limit_warning_minutes: 20
+  responsiveness:
+    callback_failure_pct: 20
+    callback_min_attempts: 10
+    window_minutes: 5
+    stuck_reserved_seconds: 60
+    stuck_min_transfers: 1
+  pending_for:
+    liquidity_warning: 1m
+    liquidity_critical: 1m
+    time_to_limit: 1m
+    participant_down: 1m
+    blind: 2m
+  admin_api_url: SWITCHPULSE_ADMIN_API_URL
+
 # Test traffic (tools/loadgen.py). Values that identify sandbox parties are read
 # from the environment (see .env.example) so they are not committed.
 load:

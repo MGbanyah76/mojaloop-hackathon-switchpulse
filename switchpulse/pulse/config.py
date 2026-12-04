@@ -119,7 +119,8 @@ class Config:
         return yaml.safe_load(open(p)) or None
 
     def _validate(self):
-        req = ["team", "grafana", "metrics", "baseline", "failure_rate", "latency", "blind", "states", "load"]
+        req = ["team", "grafana", "metrics", "baseline", "failure_rate", "latency", "blind", "states", "load",
+               "participant_watch"]
         missing = [k for k in req if k not in self.d]
         if missing:
             raise ConfigError(f"missing sections in config: {', '.join(missing)}")
@@ -144,6 +145,30 @@ class Config:
         ld = self.d["load"]
         if float(ld["rate_per_second"]) > float(ld["max_rate_per_second"]):
             raise ConfigError("load.rate_per_second is above load.max_rate_per_second")
+        pw = self.d["participant_watch"]
+        if pw.get("source") not in ("ledger_db", "admin_api"):
+            raise ConfigError("participant_watch.source must be ledger_db or admin_api")
+        if not isinstance(pw.get("participants"), list) or not isinstance(pw.get("currencies"), list):
+            raise ConfigError("participant_watch.participants and currencies must be lists")
+        if not pw["currencies"]:
+            raise ConfigError("participant_watch.currencies must not be empty")
+        warning = float(pw["warning_pct"])
+        critical = float(pw["critical_pct"])
+        if not 0 < warning < critical <= 100:
+            raise ConfigError("participant_watch warning_pct and critical_pct must satisfy 0 < warning < critical <= 100")
+        if int(pw["forecast_window_minutes"]) < 1 or int(pw["time_to_limit_warning_minutes"]) < 0:
+            raise ConfigError("participant_watch forecast/time-to-limit windows are invalid")
+        resp = pw["responsiveness"]
+        if not 0 <= float(resp["callback_failure_pct"]) <= 100:
+            raise ConfigError("participant_watch.callback_failure_pct must be between 0 and 100")
+        if int(resp["callback_min_attempts"]) < 1 or int(resp["stuck_min_transfers"]) < 1:
+            raise ConfigError("participant_watch minimum attempt/transfer counts must be at least 1")
+        if int(resp["window_minutes"]) < 1 or int(resp["stuck_reserved_seconds"]) < 1:
+            raise ConfigError("participant_watch responsiveness windows are invalid")
+        for text in pw["pending_for"].values():
+            _minutes(text)
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(pw["admin_api_url"])):
+            raise ConfigError("participant_watch.admin_api_url must be an environment variable name")
 
     def datasource_uids_set(self):
         g = self.d["grafana"]

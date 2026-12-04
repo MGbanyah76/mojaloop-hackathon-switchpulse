@@ -25,12 +25,21 @@ cfg = yaml.safe_load(open(CONFIG_PATH))
 API = cfg["admin_api"].rstrip("/")
 POLL = float(cfg.get("poll_seconds", 10))
 TIMEOUT = float(cfg.get("timeout_seconds", 5))
-HEADERS = cfg.get("headers") or {}
+HEADERS = dict(cfg.get("headers") or {})
+auth_token = os.environ.get("SWITCHPULSE_ADMIN_API_TOKEN")
+if auth_token:
+    HEADERS["Authorization"] = f"Bearer {auth_token}"
 EXCLUDE = set(cfg.get("exclude_participants", ["Hub", "hub"]))
 
 position = Gauge("hub_participant_position", "Net position of the DFSP", ["participant", "currency"])
 ndc = Gauge("hub_participant_ndc", "Net debit cap of the DFSP", ["participant", "currency"])
 alarm = Gauge("hub_participant_ndc_alarm_pct", "Alarm percentage configured on the limit", ["participant", "currency"])
+reserved = Gauge("hub_participant_reserved", "Reserved position of the DFSP", ["participant", "currency"])
+settlement = Gauge("hub_participant_settlement", "Settlement account balance of the DFSP", ["participant", "currency"])
+liquidity_cover = Gauge("hub_participant_liquidity_cover", "Usable settlement liquidity cover", ["participant", "currency"])
+effective_limit = Gauge("hub_participant_effective_limit", "Minimum of NDC and liquidity cover", ["participant", "currency"])
+utilisation = Gauge("hub_participant_utilisation_pct", "Effective-limit utilisation percentage", ["participant", "currency"])
+minutes_to_limit = Gauge("hub_participant_minutes_to_limit", "Forecast minutes until effective limit", ["participant", "currency"])
 api_up = Gauge("hub_admin_api_up", "1 if the last admin API poll succeeded")
 
 
@@ -55,12 +64,42 @@ def poll():
             for item in pos if isinstance(pos, list) else [pos]:
                 if item.get("value") is not None:
                     position.labels(name, item["currency"]).set(float(item["value"]))
-            for item in get(f"/participants/{name}/limits"):
+            accounts = get(f"/participants/{name}/accounts")
+            values = {}
+            for account in accounts if isinstance(accounts, list) else [accounts]:
+                currency = account.get("currency")
+                kind = account.get("ledgerAccountType")
+                value = account.get("value")
+                if currency is None or kind is None or value is None:
+                    continue
+                if kind == "POSITION":
+                    position.labels(name, currency).set(float(value))
+                    if account.get("reservedValue") is not None:
+                        reserved.labels(name, currency).set(float(account["reservedValue"]))
+                    values[currency] = {"position": float(value), "reserved": float(account.get("reservedValue") or 0)}
+                elif kind == "SETTLEMENT":
+                    settlement.labels(name, currency).set(float(value))
+                    values.setdefault(currency, {})["settlement"] = float(value)
+            limits = get(f"/participants/{name}/limits")
+            for item in limits if isinstance(limits, list) else [limits]:
                 lim = item.get("limit", {})
                 if lim.get("type") == "NET_DEBIT_CAP":
                     ndc.labels(name, item["currency"]).set(float(lim["value"]))
+                    values.setdefault(item["currency"], {})["ndc"] = float(lim["value"])
                     if lim.get("alarmPercentage") is not None:
                         alarm.labels(name, item["currency"]).set(float(lim["alarmPercentage"]))
+            for currency, vals in values.items():
+                settlement_value = vals.get("settlement")
+                ndc_value = vals.get("ndc")
+                cover = None if settlement_value is None else -1 * settlement_value
+                if cover is not None:
+                    liquidity_cover.labels(name, currency).set(cover)
+                if ndc_value is not None and cover is not None:
+                    limit = min(ndc_value, cover)
+                    effective_limit.labels(name, currency).set(limit)
+                    effective_position = vals.get("position", 0) + vals.get("reserved", 0)
+                    if limit != 0:
+                        utilisation.labels(name, currency).set(100.0 * effective_position / limit)
         except requests.RequestException as e:
             log.warning("could not read %s: %s", name, e)
 

@@ -1,5 +1,6 @@
 """Dashboard and alert-rule generation: structure, query syntax, thresholds."""
 import copy
+import json
 import os
 import re
 
@@ -102,7 +103,7 @@ def test_thresholds_follow_baseline(tmp_path):
 def test_no_data_handling(tmp_path):
     rules = {r["title"]: r for r in Renderer(make_cfg(tmp_path, BASELINE)).rules()}
     for t, r in rules.items():
-        if "monitoring blind" in t:
+        if "monitoring blind" in t or "blind" in t.lower():
             assert r["noDataState"] == "Alerting"      # silence is reported
         else:
             assert r["noDataState"] == "OK"            # blind rules cover silence; no duplicate alerts
@@ -139,6 +140,20 @@ def test_config_validation(tmp_path):
     bad["load"]["rate_per_second"] = 50
     with pytest.raises(ConfigError, match="max_rate"):
         Config(bad, ROOT)
+    bad = copy.deepcopy(cfg.d)
+    bad["participant_watch"]["warning_pct"] = 95
+    bad["participant_watch"]["critical_pct"] = 90
+    with pytest.raises(ConfigError, match="warning_pct"):
+        Config(bad, ROOT)
+
+
+def test_ready_import_dashboard_is_current(tmp_path):
+    cfg = Config.load(profile="local", root=ROOT)
+    rendered = Renderer(cfg).dashboard()
+    ready_path = os.path.join(ROOT, "grafana", "switchpulse-dashboard.json")
+    with open(ready_path, encoding="utf-8") as f:
+        ready = json.load(f)
+    assert ready == rendered
 
 
 def test_profiles_overlay():

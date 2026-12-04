@@ -44,6 +44,7 @@ def main(argv=None):
     i = sub.add_parser("incident")
     i.add_argument("--minutes", type=int, default=15)
     i.add_argument("--out", help="also write the summary to this file")
+    i.add_argument("--participant", help="filter affected transfers to this DFSP")
     a = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)s %(message)s")
@@ -69,7 +70,7 @@ def main(argv=None):
             deploy(cfg, gf, dry_run=a.dry_run)
             return 0
         if a.cmd == "incident":
-            text = incident(cfg, gf, a.minutes)
+            text = incident(cfg, gf, a.minutes, participant=a.participant)
             if a.out:
                 open(a.out, "w").write(text)
             return 0

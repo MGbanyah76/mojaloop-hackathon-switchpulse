@@ -61,6 +61,17 @@ Everything stays editable in the Grafana UI. A later `deploy` overwrites it with
 | DFSP response time to hub callbacks | identifies a slow participant |
 | Transfer duration by corridor | ledger cross-check, whole seconds |
 
+## Challenge 2: Participant Watch panels
+
+The dashboard's **Challenge 2: Participant watch** row contains:
+
+- liquidity position, reserved position, NDC, settlement funds, binding limit, headroom and utilisation;
+- utilisation history with warning and critical threshold lines;
+- stuck reserved transfers by payee;
+- affected stuck, expired and aborted transfers for the selected participant.
+
+The participant selector is reused by the affected-transfer panel and Challenge 2 alert links.
+
 ## Reading the baseline
 
 The baseline is the behaviour measured during a normal-load window you choose (default the last 20 minutes; at least 50 finished transfers). It is a measured average and percentile, not a model. Thresholds are set at:

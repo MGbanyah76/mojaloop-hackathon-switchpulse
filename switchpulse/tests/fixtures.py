@@ -36,8 +36,17 @@ CREATE TABLE transferStateChange (transferStateChangeId INTEGER PRIMARY KEY AUTO
   transferStateId TEXT, reason TEXT, createdDate TEXT);
 CREATE TABLE transferError (transferId TEXT PRIMARY KEY, transferStateChangeId INTEGER, errorCode INTEGER,
   errorDescription TEXT, createdDate TEXT);
+CREATE TABLE ledgerAccountType (ledgerAccountTypeId INTEGER PRIMARY KEY, name TEXT, isActive INTEGER);
+CREATE TABLE participantPosition (participantCurrencyId INTEGER PRIMARY KEY, value NUMERIC,
+  reservedValue NUMERIC, changedDate TEXT);
+CREATE TABLE participantLimitType (participantLimitTypeId INTEGER PRIMARY KEY, name TEXT, isActive INTEGER);
+CREATE TABLE participantLimit (participantLimitId INTEGER PRIMARY KEY, participantCurrencyId INTEGER,
+  participantLimitTypeId INTEGER, value NUMERIC, thresholdAlarmPercentage NUMERIC,
+  startAfterParticipantPositionChangeId INTEGER, isActive INTEGER, createdDate TEXT, createdBy TEXT);
 INSERT INTO transferParticipantRoleType VALUES
   (1,'PAYER_DFSP','',1,''),(2,'PAYEE_DFSP','',1,''),(3,'HUB','',1,''),(4,'DFSP_SETTLEMENT','',1,''),(5,'DFSP_POSITION','',1,'');
+INSERT INTO ledgerAccountType VALUES (1,'POSITION',1),(2,'SETTLEMENT',1);
+INSERT INTO participantLimitType VALUES (1,'NET_DEBIT_CAP',1);
 """
 
 
@@ -68,10 +77,30 @@ class LedgerDB:
         if name not in self._pid:
             pid = len(self._pid) + 1
             self.db.execute("INSERT INTO participant VALUES (?,?,?,1,?,?)", (pid, name, "", ts(self.now), "test"))
+            self._pid[name] = pid
             self.db.execute("INSERT INTO participantCurrency VALUES (?,?,?,?,1,?,?)",
                             (pid, pid, "USD", 1, ts(self.now), "test"))
-            self._pid[name] = pid
+            settlement_pc = pid + 100000
+            self.db.execute("INSERT INTO participantCurrency VALUES (?,?,?,?,1,?,?)",
+                            (settlement_pc, pid, "USD", 2, ts(self.now), "test"))
         return self._pid[name]
+
+    def set_participant_liquidity(self, name, position=0, reserved=0, ndc=None,
+                                  settlement_value=0):
+        pid = self._participant(name)
+        position_pc = pid
+        settlement_pc = pid + 100000
+        self.db.execute("DELETE FROM participantPosition WHERE participantCurrencyId IN (?,?)",
+                        (position_pc, settlement_pc))
+        self.db.execute("INSERT INTO participantPosition VALUES (?,?,?,?)",
+                        (position_pc, position, reserved, ts(self.now)))
+        self.db.execute("INSERT INTO participantPosition VALUES (?,?,?,?)",
+                        (settlement_pc, settlement_value, 0, ts(self.now)))
+        self.db.execute("DELETE FROM participantLimit WHERE participantCurrencyId=?", (position_pc,))
+        if ndc is not None:
+            limit_id = position_pc
+            self.db.execute("INSERT INTO participantLimit VALUES (?,?,?,?,?,?,?,?,?)",
+                            (limit_id, position_pc, 1, ndc, 75, 0, 1, ts(self.now), "test"))
 
     def _state(self, tid, state, at, reason=None):
         cur = self.db.execute("INSERT INTO transferStateChange (transferId, transferStateId, reason, createdDate) "
