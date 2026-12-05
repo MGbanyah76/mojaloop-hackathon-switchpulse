@@ -26,7 +26,7 @@ local/                    docker compose for a local Grafana (optional own Prome
 tests/                    automated tests (simulated data, clearly marked)
 docs/                     AUDIT, ARCHITECTURE, GRAFANA, TESTING
 evidence/                 test logs and screenshots for the submission
-extras/participant-watch/ liquidity exporter from the original kit (out of scope, not started)
+extras/participant-watch/ optional central-ledger admin API exporter
 ```
 
 ## Prerequisites
@@ -79,20 +79,22 @@ python -m pytest
 
 Participant Watch extends the same CLI and dashboard:
 
-- `participant_watch.source: ledger_db` uses the central-ledger tables and existing MySQL data source.
-- `participant_watch.source: admin_api` selects the brief-aligned collector path; credentials use `SWITCHPULSE_ADMIN_API_TOKEN`.
+- `participant_watch.source: ledger_db` uses central-ledger position, reserved position, NDC and settlement accounts through the MySQL data source.
+- `participant_watch.source: admin_api` uses the optional `hub-exporter`; set `SWITCHPULSE_ADMIN_API_URL` and, when required, `SWITCHPULSE_ADMIN_API_TOKEN`, then expose its Prometheus endpoint to the configured Prometheus.
+- With the admin API URL configured, `check` performs a read-only comparison against the ledger snapshot. In `admin_api` mode it also checks exporter metrics and poll health.
+- Position trend and time-to-limit forecasting require the admin API exporter. The ledger source is a current snapshot and does not fabricate a trend.
 - Liquidity uses position + reserved position versus the lower effective limit (NDC or settlement liquidity cover).
 - Responsiveness combines callback failures and the latest `RESERVED` state per payee.
 - `python switchpulse.py incident --participant <DFSP>` includes affected stuck, expired and aborted transfers.
 
-The ledger database is the working path. The existing hub exporter remains optional and has environment-only bearer authentication support. Live participant fault tests require written facilitator approval.
+`NO DATA` means the selected source is unavailable or not configured; it must not be interpreted as healthy. Live participant fault tests require written facilitator approval.
 
 ## Commands
 
 | Command | What it does | Changes anything? |
 |---|---|---|
-| `check` | Grafana reachable, token valid, data source UIDs, each configured metric present (with suggestions), ledger tables present, DB clock, recent traffic | no |
-| `baseline [--start T --end T] [--force]` | measures failure %, p50/p95, per-phase and per-DFSP times over the observation window; refuses thin or blind windows | writes `config/baseline.yaml` |
+| `check` | Grafana reachable, token valid, data source UIDs, configured metrics, ledger tables, DB clock, recent traffic; checks exporter health in `admin_api` mode and compares sources when the admin API URL is configured | no |
+| `baseline [--start T --end T] [--force]` | measures failure %, p50/p95, per-phase and per-DFSP times, and available participant snapshots/trends; refuses thin or blind windows | writes `config/baseline.yaml` |
 | `render` | writes `build/dashboard.json`, `build/alert-rules.json`, `build/contact-point.json` | local files only |
 | `deploy [--dry-run]` | creates/updates the team folder, contact point, dashboard and alert rules; removes rules it no longer generates | your team's folder on Grafana only; **never touches notification policies or data sources** |
 | `incident [--minutes N]` | prints the affected corridors, error codes, slow corridors and failed transfer IDs for a support ticket | no |

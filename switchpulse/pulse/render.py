@@ -16,6 +16,7 @@ LIQUIDITY_PANEL = "Participant liquidity table"
 LIQUIDITY_HISTORY_PANEL = "Participant utilisation % over time"
 STUCK_PANEL = "Stuck reserved transfers per payee"
 PARTICIPANT_AFFECTED_PANEL = "Affected transfers for selected participant"
+PARTICIPANT_STATUS_PANEL = "Participant responsiveness status"
 
 
 class Renderer:
@@ -270,11 +271,21 @@ class Renderer:
         # ------------------------------------------------ Challenge 2
         P.append(self._row("Challenge 2: Participant watch", y)); y += 1
         pw = c["participant_watch"]
-        liquidity_q = sql.participant_liquidity()
+        if pw["source"] == "ledger_db":
+            liquidity_targets = [self._sql_t(sql.participant_liquidity(
+                participants=pw["participants"], currencies=pw["currencies"]))]
+            liquidity_ds = self.SQL
+            liquidity_desc = ("Ledger position and reserved amount versus NDC and settlement liquidity cover. "
+                              "NO DATA means a required account or limit is missing.")
+        else:
+            liquidity_targets = [self._prom_t(metric, legend, ref=chr(65 + i), instant=True)
+                                 for i, (legend, metric) in enumerate(prom.participant_metrics())]
+            liquidity_ds = self.PROM
+            liquidity_desc = ("Live central-ledger admin API metrics from hub-exporter. "
+                              "NO DATA means the exporter or its Prometheus scrape is unavailable.")
         P.append(self._panel("table", LIQUIDITY_PANEL, (0, y, 24, 9),
-                             [self._sql_t(liquidity_q)],
-                             "Position and reserved amount versus NDC and settlement liquidity cover. Effective limit is the lower of the two; NO DATA means a required account or limit is missing.",
-                             self.SQL, options={"showHeader": True, "cellHeight": "sm"},
+                             liquidity_targets, liquidity_desc,
+                             liquidity_ds, options={"showHeader": True, "cellHeight": "sm"},
                              overrides=[{"matcher": {"id": "byName", "options": "utilisation_pct"},
                                          "properties": [{"id": "unit", "value": "percent"},
                                                         {"id": "thresholds", "value": self._th(
@@ -282,21 +293,39 @@ class Renderer:
                                                             ("red", float(pw["critical_pct"])))},
                                                         {"id": "custom.cellOptions", "value": {"type": "color-background"}}]}]))
         y += 9
-        P.append(self._panel("timeseries", LIQUIDITY_HISTORY_PANEL, (0, y, 16, 8),
-                             [self._prom_t("hub_participant_utilisation_pct", "{{participant}} / {{currency}}")],
-                             "Participant utilisation from the configured source. Warning and critical lines are absolute limits.",
-                             self.PROM, "percent", custom={**self.TS, "thresholdsStyle": {"mode": "dashed"}},
-                             options=self.TS_OPTS,
-                             extra_defaults={"min": 0, "thresholds": self._th(
-                                 ("orange", float(pw["warning_pct"])),
-                                 ("red", float(pw["critical_pct"])))},
-                             overrides=[self._dashed("Warning", "orange"), self._dashed("Critical", "red")]))
-        P.append(self._panel("table", STUCK_PANEL, (16, y, 8, 8),
+        if pw["source"] == "admin_api":
+            history = self._panel("timeseries", LIQUIDITY_HISTORY_PANEL, (0, y, 16, 8),
+                                  [self._prom_t("hub_participant_utilisation_pct", "{{participant}} / {{currency}}")],
+                                  "Participant utilisation from the admin API exporter. Warning and critical lines are absolute limits.",
+                                  self.PROM, "percent", custom={**self.TS, "thresholdsStyle": {"mode": "dashed"}},
+                                  options=self.TS_OPTS,
+                                  extra_defaults={"min": 0, "thresholds": self._th(
+                                      ("orange", float(pw["warning_pct"])),
+                                      ("red", float(pw["critical_pct"])))},
+                                  overrides=[self._dashed("Warning", "orange"), self._dashed("Critical", "red")])
+        else:
+            history = {"type": "text", "id": self._nid(), "title": LIQUIDITY_HISTORY_PANEL,
+                       "description": "Historical position snapshots are not available from the current-state ledger source.",
+                       "gridPos": {"x": 0, "y": y, "w": 16, "h": 8},
+                       "options": {"mode": "markdown",
+                                   "content": "**Utilisation history and time-to-limit forecast require `participant_watch.source: admin_api` and the exporter scrape target.**\n\nThe ledger source provides a current snapshot only; this view does not fabricate a trend."}}
+            self.panel_ids[LIQUIDITY_HISTORY_PANEL] = history["id"]
+        P.append(history)
+        P.append(self._panel("timeseries", PARTICIPANT_STATUS_PANEL, (16, y, 8, 8),
+                             [self._prom_t(prom.callback_failure_pct(
+                                 f"{pw['responsiveness']['window_minutes']}m",
+                                 pw["responsiveness"]["callback_min_attempts"]), "{{dest}}")],
+                             "Callback-failure percentage by DFSP. Healthy=0%; degraded=above 0%; not responding=at the configured alert threshold. No samples are NO DATA.",
+                             self.PROM, "percent",
+                             self._th(("orange", 0.001),
+                                      ("red", float(pw["responsiveness"]["callback_failure_pct"]))),
+                             custom=self.TS, options=self.TS_OPTS, extra_defaults={"min": 0, "max": 100}))
+        P.append(self._panel("table", STUCK_PANEL, (0, y + 8, 24, 6),
                              [self._sql_t(sql.participant_stuck(Sql.window(pw["responsiveness"]["window_minutes"]),
                                                                 pw["responsiveness"]["stuck_reserved_seconds"]))],
                              "Latest ledger state is RESERVED longer than the configured age.",
                              self.SQL, options={"showHeader": True, "cellHeight": "sm"}))
-        y += 8
+        y += 14
         P.append(self._panel("table", PARTICIPANT_AFFECTED_PANEL, (0, y, 24, 8),
                              [self._sql_t(sql.participant_affected_transfers(
                                  TF, "^${participant:regex}$", 100))],
@@ -402,7 +431,7 @@ WHERE $__timeFilter(tsc.createdDate)
         pre = f"sp-{c.team}"
         q = lat["quantile"]
         R = []
-        sqlm = lambda s: {"rawSql": s, "format": "table", "rawQuery": True, "editorMode": "code"}
+        sqlm = lambda s, fmt="table": {"rawSql": s, "format": fmt, "rawQuery": True, "editorMode": "code"}
         promm = lambda e: {"expr": e, "instant": True, "range": False, "editorMode": "code"}
 
         R.append(self._rule(
@@ -470,48 +499,93 @@ WHERE $__timeFilter(tsc.createdDate)
 
         pw = c["participant_watch"]
         pw_pending = pw["pending_for"]
-        liquidity = sql.participant_liquidity()
+        if pw["source"] == "ledger_db":
+            liquidity = sqlm(sql.participant_liquidity_alert(
+                pw["warning_pct"], pw["min_headroom_amount"], pw["participants"], pw["currencies"]), "time_series")
+            liquidity_ds = self.SQL
+            critical_liquidity = sqlm(sql.participant_liquidity_alert(
+                pw["critical_pct"], None, pw["participants"], pw["currencies"]), "time_series")
+        else:
+            liquidity = promm(prom.participant_utilisation_alert(pw["warning_pct"]))
+            liquidity_ds = self.PROM
+            critical_liquidity = promm(prom.participant_utilisation_alert(pw["critical_pct"]))
         R.append(self._rule(
-            f"{pre}-pw-liquidity-warning", "SwitchPulse: participant liquidity warning", self.SQL,
-            sqlm(liquidity), "gt", float(pw["warning_pct"]) - 0.0001,
+            f"{pre}-pw-liquidity-warning", "SwitchPulse: participant liquidity warning", liquidity_ds,
+            liquidity, "gt", float(pw["warning_pct"]),
             pw_pending["liquidity_warning"], "warning", "participant_liquidity",
-            "Participant {{ $labels.participant }} / {{ $labels.currency }} is at "
-            "{{ printf \"%.1f\" $values.B.Value }}% of its effective limit",
+            "Participant {{ $labels.participant }} / {{ $labels.currency }} is approaching its liquidity limit",
             "Binding limit {{ $labels.binding_limit }}. Headroom and affected transfers: "
             + self._link(f"?from=now-30m&to=now&var-participant={{{{ $labels.participant }}}}&viewPanel={self.panel_ids.get(LIQUIDITY_PANEL, '')}"),
-            LIQUIDITY_PANEL, no_data="OK"))
+            LIQUIDITY_PANEL, no_data="OK",
+            extra_labels={"participant": "{{ $labels.participant }}", "currency": "{{ $labels.currency }}"}))
+        if pw["source"] == "admin_api" and pw["min_headroom_amount"] is not None:
+            R.append(self._rule(
+                f"{pre}-pw-headroom", "SwitchPulse: participant headroom below floor", self.PROM,
+                promm(f"hub_participant_headroom < {float(pw['min_headroom_amount'])}"),
+                "lt", float(pw["min_headroom_amount"]), pw_pending["liquidity_warning"],
+                "warning", "participant_liquidity",
+                "Participant {{ $labels.participant }} / {{ $labels.currency }} is below minimum liquidity headroom",
+                "The binding limit is {{ $labels.limit }}. Review participant position and reserved transfers.",
+                LIQUIDITY_PANEL,
+                extra_labels={"participant": "{{ $labels.participant }}",
+                              "currency": "{{ $labels.currency }}"}))
         R.append(self._rule(
-            f"{pre}-pw-liquidity-critical", "SwitchPulse: participant liquidity critical", self.SQL,
-            sqlm(liquidity), "gt", float(pw["critical_pct"]) - 0.0001,
+            f"{pre}-pw-liquidity-critical", "SwitchPulse: participant liquidity critical", liquidity_ds,
+            critical_liquidity, "gt", float(pw["critical_pct"]),
             pw_pending["liquidity_critical"], "critical", "participant_liquidity",
-            "Participant {{ $labels.participant }} / {{ $labels.currency }} is critical at "
-            "{{ printf \"%.1f\" $values.B.Value }}% utilisation",
+            "Participant {{ $labels.participant }} / {{ $labels.currency }} has critical liquidity utilisation",
             "Binding limit {{ $labels.binding_limit }}; stop or reverse load and inspect affected transfers.",
-            LIQUIDITY_PANEL, no_data="OK"))
+            LIQUIDITY_PANEL, no_data="OK",
+            extra_labels={"participant": "{{ $labels.participant }}", "currency": "{{ $labels.currency }}"}))
+        if pw["source"] == "admin_api":
+            R.append(self._rule(
+                f"{pre}-pw-ttl", "SwitchPulse: participant time to limit", self.PROM,
+                promm("hub_participant_minutes_to_limit"), "lt", float(pw["time_to_limit_warning_minutes"]),
+                pw_pending["time_to_limit"], "warning", "participant_time_to_limit",
+                "Participant {{ $labels.participant }} is forecast to reach its limit in "
+                "{{ printf \"%.1f\" $values.B.Value }} minutes",
+                "Forecast source: configured rising position trend.",
+                LIQUIDITY_HISTORY_PANEL,
+                extra_labels={"participant": "{{ $labels.participant }}",
+                              "currency": "{{ $labels.currency }}"}))
         R.append(self._rule(
-            f"{pre}-pw-ttl", "SwitchPulse: participant time to limit", self.PROM,
-            promm("hub_participant_minutes_to_limit"), "lt", float(pw["time_to_limit_warning_minutes"]),
-            pw_pending["time_to_limit"], "warning", "participant_time_to_limit",
-            "Participant {{ $labels.participant }} is forecast to reach its limit in "
-            "{{ printf \"%.1f\" $values.B.Value }} minutes",
-            "Forecast source: configured rising position trend.",
-            LIQUIDITY_HISTORY_PANEL))
+            f"{pre}-pw-callback-down", "SwitchPulse: participant callback failures", self.PROM,
+            promm(prom.callback_failure_pct(
+                f"{pw['responsiveness']['window_minutes']}m",
+                pw["responsiveness"]["callback_min_attempts"])),
+            "gt", float(pw["responsiveness"]["callback_failure_pct"]),
+            pw_pending["participant_down"], "critical", "participant_not_responding",
+            "DFSP {{ $labels.dest }} callback failures are at "
+            "{{ printf \"%.1f\" $values.B.Value }}%",
+            "The affected participant is {{ $labels.dest }}. See the participant's transfers: "
+            + self._link(f"?from=now-30m&to=now&var-participant={{{{ $labels.dest }}}}&viewPanel={self.panel_ids.get(PARTICIPANT_AFFECTED_PANEL, '')}"),
+            PARTICIPANT_STATUS_PANEL,
+            extra_labels={"participant": "{{ $labels.dest }}"}))
         R.append(self._rule(
-            f"{pre}-pw-down", "SwitchPulse: participant not responding", self.SQL,
-            sqlm(sql.participant_stuck(Sql.window(pw["responsiveness"]["window_minutes"]),
-                                       pw["responsiveness"]["stuck_reserved_seconds"])),
+            f"{pre}-pw-stuck-down", "SwitchPulse: participant stuck transfers", self.SQL,
+            sqlm(sql.participant_stuck_alert(pw["responsiveness"]["stuck_reserved_seconds"]), "time_series"),
             "gt", float(pw["responsiveness"]["stuck_min_transfers"]) - 0.0001,
             pw_pending["participant_down"], "critical", "participant_not_responding",
-            "Payee participant {{ $labels.payee }} has {{ $values.B.Value }} stuck reserved transfers",
-            "Affected DFSP: {{ $labels.payee }}. Stuck and expired transfer IDs: "
-            + self._link(f"?from=now-30m&to=now&var-participant={{{{ $labels.payee }}}}&viewPanel={self.panel_ids.get(PARTICIPANT_AFFECTED_PANEL, '')}"),
-            STUCK_PANEL))
+            "Payee {{ $labels.participant }} has stuck reserved transfers",
+            "Affected DFSP: {{ $labels.participant }}. Stuck and expired transfer IDs: "
+            + self._link(f"?from=now-30m&to=now&var-participant={{{{ $labels.participant }}}}&viewPanel={self.panel_ids.get(PARTICIPANT_AFFECTED_PANEL, '')}"),
+            STUCK_PANEL,
+            extra_labels={"participant": "{{ $labels.participant }}"}))
+        if pw["source"] == "ledger_db":
+            blind_ds = self.SQL
+            blind_model = sqlm("SELECT COUNT(*) AS participant_rows FROM (" +
+                               sql.participant_liquidity(participants=pw["participants"],
+                                                         currencies=pw["currencies"]) + ") pw")
+            blind_op, blind_value = "lt", 1
+        else:
+            blind_ds = self.PROM
+            blind_model = promm(prom.participant_watch_blind())
+            blind_op, blind_value = "gt", 0
         R.append(self._rule(
-            f"{pre}-pw-blind", "SwitchPulse: participant watch feed blind", self.SQL,
-            sqlm("SELECT COUNT(*) AS participant_rows FROM (" + liquidity.replace(";","") + ") pw"),
-            "lt", 1, pw_pending["blind"], "warning", "participant_watch",
-            "No participant liquidity rows were returned",
-            "The ledger participant/limit feed or collector is unavailable; NO DATA is a monitoring problem.",
+            f"{pre}-pw-blind", "SwitchPulse: participant watch feed blind", blind_ds,
+            blind_model, blind_op, blind_value, pw_pending["blind"], "warning", "participant_watch",
+            "No participant liquidity data is being received",
+            "The ledger participant/limit feed or admin API exporter/scrape is unavailable; NO DATA is a monitoring problem.",
             LIQUIDITY_PANEL, no_data="Alerting"))
         return R
 

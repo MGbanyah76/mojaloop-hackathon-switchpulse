@@ -1,5 +1,7 @@
-# Participant watch (not part of SwitchPulse's two events)
+# Participant Watch admin API exporter
 
-Kept from the original kit for a possible later extension (Track 3 option 2: liquidity warnings). Not started or deployed by SwitchPulse.
+The optional `hub-exporter` polls the central-ledger admin API for active participants, positions, accounts and limits. It publishes the inputs used by the Participant Watch dashboard and alerts: position, reserved position, NDC, settlement liquidity cover, effective limit, headroom, utilisation, binding limit and time-to-limit forecast.
 
-`hub-exporter/exporter.py` polls the central-ledger admin API for participants, accounts and limits, publishing position, reserved, NDC, settlement cover, effective limit and utilisation metrics. Authentication is read only from `SWITCHPULSE_ADMIN_API_TOKEN`; it has never been tested against live sandbox credentials. Facilitators must provide the API URL and scrape access before it is enabled.
+Set `SWITCHPULSE_ADMIN_API_URL` to the admin API base URL and, when required, `SWITCHPULSE_ADMIN_API_TOKEN` to a bearer token. Do not put credentials in this file or the exporter YAML. Configure Prometheus to scrape the exporter's `listen_port` (default `9200`), then select `participant_watch.source: admin_api` and run `switchpulse.py check`.
+
+The exporter is optional and does not change participant settings. Its collector has not been validated against live sandbox credentials. Use only a read-only API identity and obtain facilitator approval before any live participant fault test.

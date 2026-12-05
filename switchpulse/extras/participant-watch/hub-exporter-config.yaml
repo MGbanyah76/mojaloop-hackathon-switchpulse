@@ -1,7 +1,7 @@
 # hub-exporter configuration. Everything environment-specific lives here.
 
-# central-ledger admin API (ask the mentors for the sandbox URL)
-admin_api: http://central-ledger.sandbox.local:3001
+# central-ledger admin API address comes from SWITCHPULSE_ADMIN_API_URL.
+admin_api_env: SWITCHPULSE_ADMIN_API_URL
 
 # Leave empty to monitor every active DFSP, or list the ones to watch
 participants: []

@@ -86,6 +86,8 @@ def test_dashboard_and_rules_are_valid(tmp_path, with_baseline):
         assert {"SwitchPulse: payment phase slower than baseline", "SwitchPulse: slow participant (DFSP)"} <= titles
     else:
         assert "SwitchPulse: payment phase slower than baseline" not in titles   # needs a baseline
+    assert "SwitchPulse: participant callback failures" in titles
+    assert "SwitchPulse: participant stuck transfers" in titles
 
 
 def test_thresholds_follow_baseline(tmp_path):
@@ -98,6 +100,27 @@ def test_thresholds_follow_baseline(tmp_path):
     th = lambda t: rules[t]["data"][2]["model"]["conditions"][0]["evaluator"]["params"][0]  # noqa: E731
     assert th("SwitchPulse: transfer failure rate above threshold") == 6.0
     assert th("SwitchPulse: transfer latency above threshold") == 0.8
+
+
+def test_participant_alerts_use_configured_thresholds_and_scoped_labels(tmp_path):
+    data = {"source": "ledger_db", "participants": ["dfsp-a"], "currencies": ["USD"],
+            "warning_pct": 70, "critical_pct": 88, "min_headroom_amount": 5,
+            "forecast_window_minutes": 20, "time_to_limit_warning_minutes": 15,
+            "responsiveness": {"callback_failure_pct": 15, "callback_min_attempts": 7,
+                               "window_minutes": 4, "stuck_reserved_seconds": 55,
+                               "stuck_min_transfers": 2},
+            "pending_for": {"liquidity_warning": "2m", "liquidity_critical": "1m",
+                            "time_to_limit": "1m", "participant_down": "1m", "blind": "2m"},
+            "admin_api_url": "SWITCHPULSE_ADMIN_API_URL"}
+    rules = {r["title"]: r for r in Renderer(make_cfg(tmp_path, participant_watch=data)).rules()}
+    warning = rules["SwitchPulse: participant liquidity warning"]
+    assert warning["data"][0]["model"]["format"] == "time_series"
+    assert "p.name IN ('dfsp-a')" in warning["data"][0]["model"]["rawSql"]
+    assert "pc.currencyId IN ('USD')" in warning["data"][0]["model"]["rawSql"]
+    assert warning["labels"]["participant"] == "{{ $labels.participant }}"
+    assert rules["SwitchPulse: participant liquidity critical"]["data"][2]["model"]["conditions"][0]["evaluator"]["params"] == [88.0]
+    callback = rules["SwitchPulse: participant callback failures"]["data"][0]["model"]["expr"]
+    assert ">= 7" in callback
 
 
 def test_no_data_handling(tmp_path):

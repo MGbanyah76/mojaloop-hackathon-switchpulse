@@ -1383,7 +1383,7 @@
       "type": "table",
       "id": 27,
       "title": "Participant liquidity table",
-      "description": "Position and reserved amount versus NDC and settlement liquidity cover. Effective limit is the lower of the two; NO DATA means a required account or limit is missing.",
+      "description": "Ledger position and reserved amount versus NDC and settlement liquidity cover. NO DATA means a required account or limit is missing.",
       "datasource": {
         "type": "mysql",
         "uid": "hub-mysql"
@@ -1401,7 +1401,7 @@
             "uid": "hub-mysql"
           },
           "refId": "A",
-          "rawSql": "SELECT\n  p.name AS participant, pc.currencyId AS currency,\n  pp.value AS position_value, COALESCE(pp.reservedValue, 0) AS reserved_value,\n  COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0) AS effective_position,\n  ndc.value AS ndc,\n  CASE WHEN sa.value IS NULL THEN NULL ELSE -1 * sa.value END AS liquidity_cover,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL\n       ELSE LEAST(ndc.value, -1 * sa.value) END AS effective_limit,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN 'NO_DATA'\n       WHEN ndc.value <= -1 * sa.value THEN 'NET_DEBIT_CAP'\n       ELSE 'SETTLEMENT' END AS binding_limit,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL\n       ELSE LEAST(ndc.value, -1 * sa.value) -\n            (COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0)) END AS headroom,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL\n       ELSE 100.0 * (COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0)) /\n            NULLIF(LEAST(ndc.value, -1 * sa.value), 0) END AS utilisation_pct,\n  pp.changedDate AS changed_date\nFROM participant p\nJOIN participantCurrency pc ON pc.participantId = p.participantId\nJOIN ledgerAccountType poslat ON poslat.ledgerAccountTypeId = pc.ledgerAccountTypeId\n  AND poslat.name = 'POSITION'\nLEFT JOIN participantPosition pp ON pp.participantCurrencyId = pc.participantCurrencyId\nLEFT JOIN participantLimitType plt ON plt.name = 'NET_DEBIT_CAP'\nLEFT JOIN participantLimit ndc ON ndc.participantCurrencyId = pc.participantCurrencyId\n  AND ndc.participantLimitTypeId = plt.participantLimitTypeId\nLEFT JOIN participantPosition sa ON sa.participantCurrencyId = (\n  SELECT spc.participantCurrencyId\n  FROM participantCurrency spc\n  JOIN ledgerAccountType setlat ON setlat.ledgerAccountTypeId = spc.ledgerAccountTypeId\n  WHERE spc.participantId = p.participantId\n    AND spc.currencyId = pc.currencyId\n    AND setlat.name = 'SETTLEMENT'\n  LIMIT 1\n)\nWHERE p.name <> 'Hub' AND p.isActive = 1",
+          "rawSql": "SELECT\n  p.name AS participant, pc.currencyId AS currency,\n  pp.value AS position_value, COALESCE(pp.reservedValue, 0) AS reserved_value,\n  COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0) AS effective_position,\n  ndc.value AS ndc,\n  CASE WHEN sa.value IS NULL THEN NULL ELSE -1 * sa.value END AS liquidity_cover,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL\n       ELSE LEAST(ndc.value, -1 * sa.value) END AS effective_limit,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN 'NO_DATA'\n       WHEN ndc.value <= -1 * sa.value THEN 'NET_DEBIT_CAP'\n       ELSE 'SETTLEMENT' END AS binding_limit,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL\n       ELSE LEAST(ndc.value, -1 * sa.value) -\n            (COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0)) END AS headroom,\n  CASE WHEN ndc.value IS NULL OR sa.value IS NULL THEN NULL\n       ELSE 100.0 * (COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0)) /\n            NULLIF(LEAST(ndc.value, -1 * sa.value), 0) END AS utilisation_pct,\n  pp.changedDate AS changed_date\nFROM participant p\nJOIN participantCurrency pc ON pc.participantId = p.participantId\nJOIN ledgerAccountType poslat ON poslat.ledgerAccountTypeId = pc.ledgerAccountTypeId\n  AND poslat.name = 'POSITION'\nLEFT JOIN participantPosition pp ON pp.participantCurrencyId = pc.participantCurrencyId\nLEFT JOIN participantLimitType plt ON plt.name = 'NET_DEBIT_CAP'\nLEFT JOIN participantLimit ndc ON ndc.participantCurrencyId = pc.participantCurrencyId\n  AND ndc.participantLimitTypeId = plt.participantLimitTypeId\nLEFT JOIN participantPosition sa ON sa.participantCurrencyId = (\n  SELECT spc.participantCurrencyId\n  FROM participantCurrency spc\n  JOIN ledgerAccountType setlat ON setlat.ledgerAccountTypeId = spc.ledgerAccountTypeId\n  WHERE spc.participantId = p.participantId\n    AND spc.currencyId = pc.currencyId\n    AND setlat.name = 'SETTLEMENT'\n  LIMIT 1\n)\nWHERE p.name <> 'Hub' AND p.isActive = 1 AND pc.currencyId IN ('USD')",
           "format": "table",
           "rawQuery": true,
           "editorMode": "code"
@@ -1458,18 +1458,34 @@
       }
     },
     {
-      "type": "timeseries",
+      "type": "text",
       "id": 28,
       "title": "Participant utilisation % over time",
-      "description": "Participant utilisation from the configured source. Warning and critical lines are absolute limits.",
+      "description": "Historical position snapshots are not available from the current-state ledger source.",
+      "gridPos": {
+        "x": 0,
+        "y": 86,
+        "w": 16,
+        "h": 8
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Utilisation history and time-to-limit forecast require `participant_watch.source: admin_api` and the exporter scrape target.**\n\nThe ledger source provides a current snapshot only; this view does not fabricate a trend."
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 29,
+      "title": "Participant responsiveness status",
+      "description": "Callback-failure percentage by DFSP. Healthy=0%; degraded=above 0%; not responding=at the configured alert threshold. No samples are NO DATA.",
       "datasource": {
         "type": "prometheus",
         "uid": "hub-prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 16,
         "y": 86,
-        "w": 16,
+        "w": 8,
         "h": 8
       },
       "targets": [
@@ -1479,8 +1495,8 @@
             "uid": "hub-prometheus"
           },
           "refId": "A",
-          "expr": "hub_participant_utilisation_pct",
-          "legendFormat": "{{participant}} / {{currency}}",
+          "expr": "(100 * sum by (dest)(increase(moja_ml_notification_event_delivery_count{success=\"false\"}[5m])) / sum by (dest)(increase(moja_ml_notification_event_delivery_count[5m]))) and on (dest) (sum by (dest)(increase(moja_ml_notification_event_delivery_count[5m])) >= 10)",
+          "legendFormat": "{{dest}}",
           "range": true,
           "instant": false,
           "editorMode": "code"
@@ -1490,17 +1506,6 @@
         "defaults": {
           "noValue": "NO DATA",
           "unit": "percent",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 2,
-            "fillOpacity": 8,
-            "showPoints": "never",
-            "spanNulls": false,
-            "thresholdsStyle": {
-              "mode": "dashed"
-            }
-          },
-          "min": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1510,83 +1515,25 @@
               },
               {
                 "color": "orange",
-                "value": 75.0
+                "value": 0.001
               },
               {
                 "color": "red",
-                "value": 90.0
-              }
-            ]
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "Warning"
-            },
-            "properties": [
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    10,
-                    10
-                  ]
-                }
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "orange"
-                }
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 2
+                "value": 20.0
               }
             ]
           },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "Critical"
-            },
-            "properties": [
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    10,
-                    10
-                  ]
-                }
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 2
-              }
-            ]
-          }
-        ]
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0,
+          "max": 100
+        },
+        "overrides": []
       },
       "options": {
         "legend": {
@@ -1602,7 +1549,7 @@
     },
     {
       "type": "table",
-      "id": 29,
+      "id": 30,
       "title": "Stuck reserved transfers per payee",
       "description": "Latest ledger state is RESERVED longer than the configured age.",
       "datasource": {
@@ -1610,10 +1557,10 @@
         "uid": "hub-mysql"
       },
       "gridPos": {
-        "x": 16,
-        "y": 86,
-        "w": 8,
-        "h": 8
+        "x": 0,
+        "y": 94,
+        "w": 24,
+        "h": 6
       },
       "targets": [
         {
@@ -1641,7 +1588,7 @@
     },
     {
       "type": "table",
-      "id": 30,
+      "id": 31,
       "title": "Affected transfers for selected participant",
       "description": "Stuck, expired and aborted transfers for the selected participant.",
       "datasource": {
@@ -1650,7 +1597,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 94,
+        "y": 100,
         "w": 24,
         "h": 8
       },

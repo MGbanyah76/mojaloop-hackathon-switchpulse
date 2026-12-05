@@ -5,7 +5,10 @@ import logging
 import os
 import re
 import time
+from math import isclose
+from urllib.parse import quote
 
+import requests
 import yaml
 
 from .grafana import Grafana, GrafanaError, frame_rows, frame_scalar, frame_series
@@ -30,6 +33,93 @@ def _parse_time(text):
     if t.tzinfo is None:
         t = t.replace(tzinfo=UTC)
     return t.timestamp()
+
+
+def _api_items(body, key):
+    if isinstance(body, list):
+        return body
+    if not isinstance(body, dict):
+        return [body]
+    value = body.get(key)
+    if value is None and isinstance(body.get("data"), (list, dict)):
+        return _api_items(body["data"], key)
+    if value is None:
+        return [body]
+    return value if isinstance(value, list) else [value]
+
+
+def _admin_api_snapshot(url, token, participant_names=None):
+    session = requests.Session()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+    def get(path):
+        response = session.get(f"{url.rstrip('/')}{path}", headers=headers, timeout=5)
+        response.raise_for_status()
+        return response.json()
+
+    if participant_names:
+        names = participant_names
+    else:
+        names = [p["name"] for p in _api_items(get("/participants"), "participants")
+                 if p.get("name") and p.get("isActive", 1) and p["name"].lower() != "hub"]
+    snapshot = {}
+    for name in names:
+        encoded = quote(name, safe="")
+        values = {}
+        for item in _api_items(get(f"/participants/{encoded}/positions"), "positions"):
+            if item.get("currency") and item.get("value") is not None:
+                values.setdefault(item["currency"], {})["position_value"] = float(item["value"])
+        for account in _api_items(get(f"/participants/{encoded}/accounts"), "accounts"):
+            currency = account.get("currency")
+            value = account.get("value")
+            if not currency or value is None:
+                continue
+            currency_values = values.setdefault(currency, {})
+            if account.get("ledgerAccountType") == "POSITION":
+                currency_values["position_value"] = float(value)
+                currency_values["reserved_value"] = float(account.get("reservedValue") or 0)
+            elif account.get("ledgerAccountType") == "SETTLEMENT":
+                currency_values["settlement_value"] = float(value)
+        for item in _api_items(get(f"/participants/{encoded}/limits"), "limits"):
+            limit = item.get("limit", {})
+            if limit.get("type") == "NET_DEBIT_CAP" and item.get("currency") and limit.get("value") is not None:
+                values.setdefault(item["currency"], {})["ndc"] = float(limit["value"])
+        snapshot[name] = values
+    return snapshot
+
+
+def _participant_snapshot_differences(ledger_rows, api_snapshot):
+    fields = {
+        "position_value": "position",
+        "reserved_value": "reserved",
+        "ndc": "ndc",
+        "settlement_value": "settlement",
+    }
+    differences = []
+    ledger_by_key = {(row.get("participant"), row.get("currency")): row for row in ledger_rows}
+    pairs = set(ledger_by_key)
+    pairs.update((participant, currency) for participant, currencies in api_snapshot.items()
+                 for currency in currencies)
+    for participant, currency in sorted(pairs):
+        row = ledger_by_key.get((participant, currency))
+        api_values = api_snapshot.get(participant, {}).get(currency)
+        if row is None or api_values is None:
+            missing = "ledger" if row is None else "admin_api"
+            differences.append(f"{participant}/{currency} missing from {missing}")
+            continue
+        ledger_values = {
+            "position_value": row.get("position_value"),
+            "reserved_value": row.get("reserved_value"),
+            "ndc": row.get("ndc"),
+            "settlement_value": None if row.get("liquidity_cover") is None else -float(row["liquidity_cover"]),
+        }
+        for key, label in fields.items():
+            left, right = ledger_values[key], api_values.get(key)
+            if left is None and right is None:
+                continue
+            if left is None or right is None or not isclose(float(left), float(right), rel_tol=1e-6, abs_tol=0.01):
+                differences.append(f"{participant}/{currency} {label}: ledger={left}, admin_api={right}")
+    return differences
 
 
 # ======================================================================= check
@@ -86,9 +176,11 @@ def check(cfg, gf, out=print):
     prom_ds = {"type": "prometheus", "uid": g["prometheus_uid"]}
     sql_ds = {"type": "mysql", "uid": g["mysql_uid"]}
 
+    metric_names = set()
     out("\nPrometheus metrics (names in config/switchpulse.yaml -> metrics)")
     try:
         names = gf.prom_names(g["prometheus_uid"])
+        metric_names = names
         ok(f"{len(names)} metric names on this Prometheus")
         moja = sorted(n for n in names if n.startswith("moja"))
         for m in Prom(cfg["metrics"]).all_metric_names():
@@ -102,6 +194,30 @@ def check(cfg, gf, out=print):
             bad(f"{cfg['metrics']['transfer_e2e']} has no _bucket series: percentiles cannot be computed")
     except GrafanaError as e:
         bad(f"cannot list metric names: {e}")
+    pw = cfg["participant_watch"]
+    admin_url = os.environ.get(pw["admin_api_url"], "").rstrip("/")
+    if pw["source"] == "admin_api":
+        required = ("hub_admin_api_up", "hub_participant_position", "hub_participant_reserved",
+                    "hub_participant_ndc", "hub_participant_settlement", "hub_participant_headroom",
+                    "hub_participant_utilisation_pct", "hub_participant_minutes_to_limit")
+        missing = [metric for metric in required if metric not in metric_names]
+        if missing:
+            bad(f"admin_api exporter metrics missing: {', '.join(missing)}")
+        else:
+            try:
+                health = gf.query([{"refId": "H", "datasource": prom_ds, "instant": True, "range": False,
+                                    "expr": "hub_admin_api_up"}])
+                values = frame_series(health.get("H"))
+                if not values:
+                    bad("hub_admin_api_up has no sample")
+                elif not any(value == 1 for value in values.values()):
+                    bad("hub-exporter is scraped but its admin API poll is failing (hub_admin_api_up=0)")
+                else:
+                    ok("hub-exporter admin API poll is healthy")
+            except GrafanaError as e:
+                bad(f"cannot query hub-exporter health: {e}")
+        if not admin_url:
+            bad(f"{pw['admin_api_url']} is required when participant_watch.source is admin_api")
 
     out("\nCentral ledger database")
     try:
@@ -131,6 +247,32 @@ def check(cfg, gf, out=print):
                 warn("no transfer state changes found yet")
     except GrafanaError as e:
         bad(f"cannot query the central ledger: {e}")
+
+    if admin_url:
+        out("\nRead-only admin API / ledger cross-check")
+        try:
+            api_snapshot = _admin_api_snapshot(
+                admin_url, os.environ.get("SWITCHPULSE_ADMIN_API_TOKEN"),
+                pw["participants"] or None)
+            liquidity = gf.query([{"refId": "P", "datasource": sql_ds,
+                                   "rawSql": Sql.participant_liquidity(
+                                       participants=pw["participants"], currencies=pw["currencies"]),
+                                   "format": "table"}])
+            rows = frame_rows(liquidity.get("P"))
+            if not rows:
+                raise ValueError("ledger returned no participant rows")
+            differences = _participant_snapshot_differences(rows, api_snapshot)
+            if differences:
+                (bad if pw["source"] == "admin_api" else warn)(
+                    f"{len(differences)} participant value(s) differ between sources")
+                for difference in differences[:20]:
+                    out(f"         {difference}")
+            else:
+                ok(f"participant positions, reserved amounts, NDC and settlement balances agree "
+                   f"for {len(rows)} ledger rows")
+        except (GrafanaError, requests.RequestException, ValueError, KeyError) as e:
+            message = f"cross-source comparison unavailable ({type(e).__name__})"
+            (bad if pw["source"] == "admin_api" else warn)(message)
 
     out("\nTraffic in the last 10 minutes")
     try:
@@ -170,13 +312,21 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
 
     queries = [pq("P95", prom.quantile_over(q, win)), pq("P50", prom.quantile_over(0.5, win)),
                pq("N", prom.samples(win)), pq("CB", prom.callback_avg_over(win)),
-               pq("CBD", prom.callback_avg_over(win, by_dest=True))]
+               pq("CBD", prom.callback_avg_over(win, by_dest=True)),
+               pq("CBF", prom.callback_failure_pct(
+                   win, cfg["participant_watch"]["responsiveness"]["callback_min_attempts"])),
+               pq("PWR", f"deriv(hub_participant_position[{win}]) * 60")]
     queries += [pq(f"PH_{p}", prom.phase_avg_over(p, win)) for p in cfg["metrics"]["phases"]]
     res = gf.query(queries, start=end - 60, end=end)
     led = gf.query([{"refId": "L", "datasource": sql_ds, "format": "table",
                      "rawSql": sql.failure_summary("$__timeFilter(tsc.createdDate)")}], start=start, end=end)
     pwled = gf.query([{"refId": "PW", "datasource": sql_ds, "format": "table",
                        "rawSql": sql.participant_liquidity()}], start=start, end=end)
+    pwstuck = gf.query([{"refId": "PWS", "datasource": sql_ds, "format": "table",
+                         "rawSql": sql.participant_stuck(
+                             Sql.window(cfg["participant_watch"]["responsiveness"]["window_minutes"]),
+                             cfg["participant_watch"]["responsiveness"]["stuck_reserved_seconds"])}],
+                       start=start, end=end)
     r = (frame_rows(led.get("L")) or [{}])[0]
     completed, failed = int(r.get("completed") or 0), int(r.get("failed") or 0)
     finished = completed + failed
@@ -191,16 +341,28 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
         "phase_avg_seconds": {p: frame_scalar(res.get(f"PH_{p}")) for p in cfg["metrics"]["phases"]},
     }
     participant_baselines = {}
+    callback_times = {k.replace("dest=", ""): v for k, v in frame_series(res.get("CBD")).items()}
+    callback_failures = {k.replace("dest=", ""): v for k, v in frame_series(res.get("CBF")).items()}
+    position_rates = frame_series(res.get("PWR"))
+    stuck_counts = {r["payee"]: int(r.get("stuck_transfers") or 0)
+                    for r in frame_rows(pwstuck.get("PWS")) if r.get("payee")}
     for row in frame_rows(pwled.get("PW")):
         participant = row.get("participant")
         if participant:
-            participant_baselines.setdefault(participant, {})[row.get("currency") or ""] = {
+            values_for_participant = {
                 "normal_utilisation_pct": row.get("utilisation_pct"),
-                "normal_stuck_count": 0,
-                "normal_callback_response_seconds": None,
-                "normal_callback_failure_pct": 0,
-                "position_change_rate_per_minute": None,
+                "normal_stuck_count": stuck_counts.get(participant, 0),
             }
+            if participant in callback_times:
+                values_for_participant["normal_callback_response_seconds"] = callback_times[participant]
+            if participant in callback_failures:
+                values_for_participant["normal_callback_failure_pct"] = callback_failures[participant]
+            for label_set, rate in position_rates.items():
+                labels = dict(item.split("=", 1) for item in label_set.split(",") if "=" in item)
+                if labels.get("participant") == participant and labels.get("currency") == row.get("currency"):
+                    values_for_participant["position_change_rate_per_minute"] = rate
+                    break
+            participant_baselines.setdefault(participant, {})[row.get("currency") or ""] = values_for_participant
     values["participant_watch"] = participant_baselines
     problems = []
     if finished < int(b["min_completed_transfers"]):

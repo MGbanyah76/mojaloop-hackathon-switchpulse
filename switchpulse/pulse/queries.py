@@ -16,7 +16,7 @@ SQL targets the Mojaloop central_ledger schema (MySQL):
 
 
 def _in(values):
-    return ", ".join(f"'{v}'" for v in values)
+    return ", ".join("'" + str(v).replace("'", "''") + "'" for v in values)
 
 
 class Sql:
@@ -206,8 +206,14 @@ WHERE {time_filter}
 
     # ---- Challenge 2: participant liquidity -------------------------------
     @staticmethod
-    def participant_liquidity(time_filter=None):
-        return """SELECT
+    def participant_liquidity(time_filter=None, participants=None, currencies=None):
+        filters = []
+        if participants:
+            filters.append(f"p.name IN ({_in(participants)})")
+        if currencies:
+            filters.append(f"pc.currencyId IN ({_in(currencies)})")
+        where = " AND ".join(["p.name <> 'Hub'", "p.isActive = 1"] + filters)
+        return f"""SELECT
   p.name AS participant, pc.currencyId AS currency,
   pp.value AS position_value, COALESCE(pp.reservedValue, 0) AS reserved_value,
   COALESCE(pp.value, 0) + COALESCE(pp.reservedValue, 0) AS effective_position,
@@ -242,7 +248,24 @@ LEFT JOIN participantPosition sa ON sa.participantCurrencyId = (
     AND setlat.name = 'SETTLEMENT'
   LIMIT 1
 )
-WHERE p.name <> 'Hub' AND p.isActive = 1"""
+WHERE {where}"""
+
+    @staticmethod
+    def participant_liquidity_alert(warning_pct, min_headroom=None, participants=None, currencies=None):
+        liquidity = Sql.participant_liquidity(participants=participants, currencies=currencies)
+        alert_value = "utilisation_pct"
+        if min_headroom is not None:
+            alert_value = (f"CASE WHEN headroom <= {float(min_headroom)} THEN {float(warning_pct) + 0.001} "
+                           "ELSE utilisation_pct END")
+        return f"""SELECT
+  NOW() AS time,
+  CONCAT(participant, ' / ', currency) AS metric,
+  participant,
+  currency,
+  binding_limit,
+  {alert_value} AS value
+FROM ({liquidity}) participant_liquidity
+WHERE utilisation_pct IS NOT NULL"""
 
     @staticmethod
     def participant_stuck(time_filter, stuck_seconds, participant_filter=None):
@@ -268,6 +291,16 @@ WHERE s.transferStateId = 'RESERVED'
   AND s.createdDate <= NOW() - INTERVAL {int(stuck_seconds)} SECOND{pf}
 GROUP BY pb.name
 ORDER BY stuck_transfers DESC"""
+
+    @staticmethod
+    def participant_stuck_alert(stuck_seconds):
+        query = Sql.participant_stuck("", stuck_seconds)
+        return f"""SELECT
+  NOW() AS time,
+  payee AS metric,
+  payee AS participant,
+  stuck_transfers AS value
+FROM ({query}) participant_stuck"""
 
     @staticmethod
     def participant_expiries(time_filter, participant_filter=None):
@@ -391,6 +424,33 @@ class Prom:
 
     def callback_avg_by_dest(self, window):
         return self._avg(self.m["callback_delivery"], window, "dest")
+
+    def callback_failure_pct(self, window, min_attempts):
+        total = f"sum by (dest)(increase({self.m['callback_delivery']}_count[{window}]))"
+        failed = (f"sum by (dest)(increase({self.m['callback_delivery']}_count"
+                  f'{{success="false"}}[{window}]))')
+        return (f"(100 * {failed} / {total}) "
+                f"and on (dest) ({total} >= {int(min_attempts)})")
+
+    def participant_metrics(self):
+        return [
+            ("Position", "hub_participant_position"),
+            ("Reserved", "hub_participant_reserved"),
+            ("NDC", "hub_participant_ndc"),
+            ("Settlement balance", "hub_participant_settlement"),
+            ("Liquidity cover", "hub_participant_liquidity_cover"),
+            ("Effective limit", "hub_participant_effective_limit"),
+            ("Headroom", "hub_participant_headroom"),
+            ("Utilisation %", "hub_participant_utilisation_pct"),
+        ]
+
+    def participant_utilisation_alert(self, warning_pct, min_headroom=None):
+        del min_headroom
+        return f"hub_participant_utilisation_pct > {float(warning_pct)}"
+
+    @staticmethod
+    def participant_watch_blind():
+        return "(hub_admin_api_up == 0) or absent(hub_admin_api_up)"
 
     def callback_avg_over(self, window, by_dest=False):
         return self._avg_over(self.m["callback_delivery"], window, "dest" if by_dest else "")

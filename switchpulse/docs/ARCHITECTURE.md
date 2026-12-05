@@ -30,9 +30,11 @@ SwitchPulse adds no service to the sandbox. It reads through Grafana's existing 
 
 ## Participant Watch architecture decision
 
-For Challenge 2, **ledger_db is the working source**: it uses the existing read-only central-ledger MySQL data source and needs no extra infrastructure. It reads position, reserved position, NDC, settlement accounts and the latest transfer state.
+For Challenge 2, `ledger_db` reads position, reserved position, NDC, settlement accounts and latest transfer state through the existing read-only central-ledger MySQL data source.
 
-The central-ledger admin API collector (`extras/participant-watch/hub-exporter`) is the brief-aligned **admin_api** option. It publishes position, reserved, settlement cover, effective limit and utilisation metrics; `SWITCHPULSE_ADMIN_API_TOKEN` supplies authentication. It remains optional until facilitators provide a reachable API URL and a Prometheus scrape path.
+The central-ledger admin API collector (`extras/participant-watch/hub-exporter`) is the **admin_api** option. It publishes position, reserved, settlement cover, effective limit, utilisation and rising-position forecast metrics. Set `SWITCHPULSE_ADMIN_API_URL` and, when required, `SWITCHPULSE_ADMIN_API_TOKEN`; Prometheus must scrape the exporter. When the URL is configured, `check` compares read-only API values against ledger values. In `admin_api` mode it also verifies the expected exporter metric names and `hub_admin_api_up`.
+
+The ledger source provides a current snapshot, not historical positions. Utilisation history and time-to-limit forecasting are therefore only available with the admin API exporter. An unavailable source is displayed as `NO DATA` and is not considered healthy.
 
 ## Data flow
 
