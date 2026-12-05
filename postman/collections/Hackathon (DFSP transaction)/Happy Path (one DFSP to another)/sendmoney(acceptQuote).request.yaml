@@ -1,0 +1,265 @@
+$kind: http-request
+method: PUT
+url: 'https://pivotal.hackathon.paynana.org/secured/sendmoney/{{transferId}}'
+order: 3000
+headers:
+  - key: 'Content-Type'
+    value: 'application/json'
+  - key: 'Accept'
+    value: 'application/json'
+  - key: 'Date'
+    value: '{{$isoTimestamp}}'
+  - key: 'fspiop-source'
+    value: '{{fspiop_source}}'
+  - key: 'Authorization'
+    value: '{{token_quote}}'
+body:
+  type: json
+  content: |-
+    {
+        "acceptQuote": true
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test("Status code is 200", function () {
+          pm.response.to.have.status(200);
+      });
+
+      // Parse JSON response
+      let response = pm.response.json();
+
+      // origin resquest
+      const originalRequest = JSON.parse(
+          pm.collectionVariables.get("sendMoneyRequest")
+      );
+
+      // ✅ Validate top-level fields
+      pm.test("transferId is present", function () {
+          pm.expect(response).to.have.property("transferId");
+      });
+
+      pm.test("homeTransactionId is correct", function () {
+          pm.expect(response.homeTransactionId).to.eql("b51ec534-ee48-4575-b6a9-ead2751b6052");
+      });
+
+      // pm.test("amount, fee and currency validation", function () {
+      //     pm.expect(response.amount).to.eql(originalRequest.amount);
+      //     pm.expect(response.currency).to.eql(originalRequest.currency);
+
+
+      //     pm.expect(response.payeeReceiveAmount).to.eql("500");
+      //     pm.expect(response.transferAmount).to.eql("1500");
+      //     pm.expect(response.payeeFee).to.eql("262");
+      //     pm.expect(response.payerFee).to.eql("613");
+      //     pm.expect(response.schemeFee).to.eql("125");
+
+      // });
+
+      pm.test("amountType should be " + originalRequest.amountType, function () {
+          pm.expect(response.amountType).to.eql(originalRequest.amountType);
+      });
+
+      function validateFeeCalculation(response) {
+
+          const amount = Number(response.amount);
+          const payeeFee = Number(response.payeeFee || 0);
+          const payerFee = Number(response.payerFee || 0);
+          const schemeFee = Number(response.schemeFee || 0);
+
+          const totalFee = payeeFee + payerFee + schemeFee;
+
+          console.log("Amount:", amount);
+          console.log("Total Fee:", totalFee);
+
+          if (String(response.amountType).toUpperCase() === "RECEIVE") {
+
+              pm.test("Payee Receive Amount should equal Amount", () => {
+                  pm.expect(response.payeeReceiveAmount).to.eql(originalRequest.amount);
+              });
+
+              pm.test("Transaction Amount should equal Amount + Total Fee", () => {
+                  pm.expect(response.transferAmount).to.eql(String(amount + totalFee));
+              });
+
+          } else {
+
+              pm.test("Payee Receive Amount should equal = Amount - Total Fee", () => {
+                  pm.expect(response.payeeReceiveAmount).to.eql(String(amount - totalFee));
+              });
+
+              pm.test("Transaction Amount should equal Amount", () => {
+                  pm.expect(response.transferAmount).to.eql(originalRequest.amount);
+              });
+
+          }
+      }
+
+      validateFeeCalculation(response);
+
+      pm.test("amount and currency validation", function () {
+          pm.expect(response.amount).to.eql(originalRequest.amount);
+          pm.expect(response.currency).to.eql(originalRequest.currency);
+      });
+
+      pm.test("currentState should be COMPLETED", function () {
+          pm.expect(response.currentState).to.eql("COMPLETED");
+      });
+
+      pm.test("transactionType should be " + originalRequest.transactionType, function () {
+          pm.expect(response.transactionType).to.eql(originalRequest.transactionType);
+      });
+
+      pm.test("subScenario should be " + originalRequest.subScenario, function () {
+          pm.expect(response.subScenario).to.eql(originalRequest.subScenario);
+      });
+
+      pm.test("note should be QA Testing", function () {
+          pm.expect(response.note).to.eql("QA Testing");
+      });
+
+      // ✅ Validate 'from' object
+      // Validate 'from' object
+      pm.test("'from' object validation", function () {
+          pm.expect(response.from.type).to.eql(originalRequest.from.type);
+          pm.expect(response.from.idType).to.eql(originalRequest.from.idType);
+          pm.expect(response.from.idValue).to.eql(originalRequest.from.idValue);
+          pm.expect(response.from.fspId).to.eql(originalRequest.from.fspId);
+      });
+
+      //  ✅ Validate 'to' object
+      pm.test("'to' object validation", function () {
+          // pm.expect(response.to.type).to.eql("CONSUMER");
+          pm.expect(response.to.idType).to.eql(originalRequest.to.idType);
+          pm.expect(response.to.idValue).to.eql(originalRequest.to.idValue);
+          // pm.expect(response.to.displayName).to.eql("Hmwe Pwint");
+          // pm.expect(response.to.firstName).to.eql("Hmwe");
+          // pm.expect(response.to.lastName).to.eql("Pwint");
+          pm.expect(response.to.fspId).to.eql(originalRequest.to.fspId);
+      });
+
+
+
+      // ✅ Validate supportedCurrencies array
+      pm.test("supportedCurrencies should contain GNF", function () {
+          pm.expect(response.supportedCurrencies).to.include.members(["GNF"]);
+      });
+
+      // ✅ Validate timestamp format
+      pm.test("initiatedTimestamp should be a valid ISO date", function () {
+          pm.expect(new Date(response.initiatedTimestamp).toISOString()).to.eql(response.initiatedTimestamp);
+      });
+
+      // ✅ Validate direction
+      pm.test("direction should be OUTGOING", function () {
+          pm.expect(response.direction).to.eql("OUTGOING");
+      });
+  - type: beforeRequest
+    language: text/javascript
+    code: |-
+      // ======================================================
+      // JWT RS256 Generator - Postman Pre-request Script
+      // Uses: jsrsasign (npm)
+      // Package: npm:jsrsasign@11.1.3
+      // ======================================================
+
+      const jsrsasign = pm.require('npm:jsrsasign@11.1.3');
+
+      try {
+
+          // ==================================================
+          // 1. Get Request Body
+          // ==================================================
+
+          if (!pm.request.body || pm.request.body.mode !== "raw") {
+              throw new Error("Only raw JSON body is supported.");
+          }
+
+          let rawBody = pm.request.body.raw || "";
+
+          // Replace {{variables}}
+          rawBody = pm.variables.replaceIn(rawBody);
+
+          console.log("========== Resolved Request Body ==========");
+          console.log(rawBody);
+
+          let payload;
+
+          try {
+              payload = JSON.parse(rawBody);
+          } catch (e) {
+              throw new Error("Request body is not valid JSON.");
+          }
+
+          // ==================================================
+          // 2. Read Private Key
+          // ==================================================
+
+          let privateKeyPem =
+              pm.environment.get("fsp_private_keys") ||
+              pm.collectionVariables.get("fsp_private_keys");
+
+          if (!privateKeyPem) {
+              throw new Error("Collection/Environment variable 'fsp_private_keys' not found.");
+          }
+
+          privateKeyPem = privateKeyPem.replace(/\\n/g, "\n");
+
+          // ==================================================
+          // 3. JWT Header
+          // ==================================================
+
+          const header = {
+              alg: "RS256",
+              typ: "JWT"
+          };
+
+          // ==================================================
+          // 4. Generate JWT
+          // ==================================================
+
+          const jwt = jsrsasign.KJUR.jws.JWS.sign(
+              "RS256",
+              JSON.stringify(header),
+              JSON.stringify(payload),
+              privateKeyPem
+          );
+
+          // ==================================================
+          // 5. Save JWT
+          // ==================================================
+
+          pm.collectionVariables.set("token_quote", jwt);
+
+          // ==================================================
+          // 6. Update Authorization Header
+          // ==================================================
+
+          pm.request.headers.remove("Authorization");
+
+          pm.request.headers.add({
+              key: "Authorization",
+              value: jwt
+          });
+
+          // ==================================================
+          // 7. Logging
+          // ==================================================
+
+          console.log("========== JWT ==========");
+          console.log("Length :", jwt.length);
+          console.log("Start  :", jwt.substring(0, 60));
+
+          console.log("========== Headers ==========");
+          console.log(pm.request.headers.toJSON());
+
+          console.log("JWT generated successfully.");
+
+      } catch (err) {
+
+          console.error("JWT ERROR:");
+          console.error(err.message);
+
+          throw err;
+      }

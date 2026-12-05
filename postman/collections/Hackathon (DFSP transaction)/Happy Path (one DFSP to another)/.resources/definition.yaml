@@ -1,0 +1,139 @@
+$kind: collection
+name: 'Happy Path (one DFSP to another)'
+order: 1000
+scripts:
+  - type: beforeRequest
+    language: text/javascript
+    code: |-
+      // // ─────────────────────────────────────────────
+      // // JWT RS256 Generator — Pre-request Script
+      // // Algorithm: RSA-SHA256 (asymmetric)
+      // // Reads private key from environment variable: fsp_private_keys
+      // // Reads FSP source ID from environment variable: fspiop_source
+      // // ────────────────────────────────────────────
+
+      // (async () => {
+
+      //   // ── 1. Read the exact raw request body ──────
+      //   const bodyMode = pm.request.body ? pm.request.body.mode : null;
+      //   let rawBody = '';
+
+      //   if (bodyMode === 'raw') {
+      //     rawBody = pm.request.body.raw || '';
+      //     rawBody = pm.variables.replaceIn(rawBody);
+      //     // Normalize JSON body to compact form to match what the server receives
+      //     try {
+      //       rawBody = JSON.stringify(JSON.parse(rawBody));
+      //     } catch (e) {
+      //       // Not valid JSON, use as-is
+      //     }
+      //   } else if (bodyMode === 'urlencoded') {
+      //     rawBody = pm.request.body.urlencoded.map(p => `${p.key}=${p.value}`).join('&');
+      //   }
+
+      //   console.log('[JWT] Signing body:', rawBody);
+
+      //   // ── 2. Retrieve private key from environment ─
+      //   // Store your RSA private key (PEM format) in the environment variable 'fsp_private_keys'
+      //   console.log(pm.environment.get("fsp_private_keys"));
+
+      //   const privateKeyPemRaw = pm.environment.get('fsp_private_keys') || pm.variables.get('fsp_private_keys');
+      //   if (!privateKeyPemRaw) throw new Error('[JWT] fsp_private_keys is not set in the environment.');
+      //   const privateKeyPem = privateKeyPemRaw.replace(/\\n/g, '\n');
+
+      //   // ── 3. Retrieve fspiop_source from environment ─
+      //   const fspiop_source = pm.environment.get('fspiop_source') || pm.variables.get('fspiop_source');
+      //   if (!fspiop_source) throw new Error('[JWT] fspiop_source is not set in the environment.');
+
+      //   // ── 4. Build JWT Header & Payload ───────────
+      //   const header = {
+      //     alg: 'RS256',
+      //     typ: 'JWT'
+      //   };
+
+      //   // Use the raw request body directly as the JWT payload
+      //   const payload = JSON.parse(rawBody);
+
+      //   // ── 5. Encode & Sign ────────────────────────
+      //   const b64Header  = base64urlEncode(JSON.stringify(header));
+      //   const b64Payload = base64urlEncode(JSON.stringify(payload));
+      //   const signingInput = `${b64Header}.${b64Payload}`;
+
+      //   const signature = await rsaSign(privateKeyPem, signingInput);
+      //   const jwt = `${signingInput}.${signature}`;
+
+      //   // ── 6. Store in environment variable ────────
+      // //   pm.environment.set('jwt_token', jwt);
+      // // Remove any existing Authorization header
+      // // pm.request.headers.remove("Authorization");
+      // pm.collectionVariables.set("token", jwt);
+      // // Add the generated JWT directly
+      // // pm.request.headers.add({
+      // //     key: "Authorization",
+      // //     value: jwt
+      // // });
+
+      // console.log("[JWT] Authorization header updated.");
+      // console.log(pm.collectionVariables.get("token"));
+
+      //   console.log('[JWT] RS256 token generated and stored in jwt_token');
+      //   const parts = jwt.split('.');
+      //   console.log('[JWT] Header:', parts[0]);
+      //   console.log('[JWT] Payload:', parts[1]);
+      //   console.log('[JWT] Signature:', parts[2]);
+      //   console.log('[JWT] Full token (copy all 3 parts):', parts[0] + '.' + parts[1] + '.' + parts[2]);
+
+      //   // ── Utility Functions ────────────────────────
+
+      //   function base64urlEncode(str) {
+      //     return btoa(unescape(encodeURIComponent(str)))
+      //       .replace(/\+/g, '-')
+      //       .replace(/\//g, '_')
+      //       .replace(/=+$/, '');
+      //   }
+
+      //   function base64urlEncodeBuffer(buffer) {
+      //     const bytes = new Uint8Array(buffer);
+      //     let binary = '';
+      //     bytes.forEach(b => binary += String.fromCharCode(b));
+      //     return btoa(binary)
+      //       .replace(/\+/g, '-')
+      //       .replace(/\//g, '_')
+      //       .replace(/=+$/, '');
+      //   }
+
+      //   async function rsaSign(pemKey, data) {
+      //     // Strip PEM headers and decode base64
+      //     const pemContents = pemKey
+      //       .replace(/-----BEGIN (RSA )?PRIVATE KEY-----/, '')
+      //       .replace(/-----END (RSA )?PRIVATE KEY-----/, '')
+      //       .replace(/\s+/g, '');
+      //     const binaryDer = Uint8Array.from(atob(pemContents), c => c.charCodeAt(0));
+
+      //     // Try PKCS#8 first, fall back to PKCS#1 (RSA) format
+      //     let cryptoKey;
+      //     try {
+      //       cryptoKey = await crypto.subtle.importKey(
+      //         'pkcs8',
+      //         binaryDer.buffer,
+      //         { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      //         false,
+      //         ['sign']
+      //       );
+      //     } catch (e) {
+      //       throw new Error('[JWT] Failed to import private key. Ensure fsp_private_keys is a valid PEM-encoded RSA private key (PKCS#8 or PKCS#1). Error: ' + e.message);
+      //     }
+
+      //     const enc = new TextEncoder();
+      //     const sigBuffer = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', cryptoKey, enc.encode(data));
+      //     return base64urlEncodeBuffer(sigBuffer);
+      //   }
+
+      //   async function sha256Hex(str) {
+      //     const enc = new TextEncoder();
+      //     const hashBuffer = await crypto.subtle.digest('SHA-256', enc.encode(str));
+      //     return Array.from(new Uint8Array(hashBuffer))
+      //       .map(b => b.toString(16).padStart(2, '0')).join('');
+      //   }
+
+      // })();
