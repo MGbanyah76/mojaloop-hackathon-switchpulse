@@ -160,7 +160,10 @@ def check(cfg, gf, out=print):
             out(f"         {d['type']:<10} uid={d['uid']:<24} name={d['name']}")
     g = cfg["grafana"]
     uids = {d["uid"]: d for d in dss}
-    for key, typ in (("prometheus_uid", "prometheus"), ("mysql_uid", "mysql")):
+    required_sources = [("prometheus_uid", "prometheus")]
+    if cfg["ledger_db"]["enabled"]:
+        required_sources.append(("mysql_uid", "mysql"))
+    for key, typ in required_sources:
         u = g.get(key)
         if not u or u == "CHANGE_ME":
             bad(f"grafana.{key} is not set in config; copy the uid of the {typ} data source above")
@@ -174,7 +177,7 @@ def check(cfg, gf, out=print):
         return problems
 
     prom_ds = {"type": "prometheus", "uid": g["prometheus_uid"]}
-    sql_ds = {"type": "mysql", "uid": g["mysql_uid"]}
+    sql_ds = {"type": "mysql", "uid": g.get("mysql_uid", "")}
 
     metric_names = set()
     out("\nPrometheus metrics (names in config/switchpulse.yaml -> metrics)")
@@ -183,15 +186,31 @@ def check(cfg, gf, out=print):
         metric_names = names
         ok(f"{len(names)} metric names on this Prometheus")
         moja = sorted(n for n in names if n.startswith("moja"))
-        for m in Prom(cfg["metrics"]).all_metric_names():
-            if f"{m}_count" in names:
-                ok(f"{m}")
+        prom = Prom(cfg["metrics"], cfg["service_impact"])
+        for m in prom.all_metric_names():
+            for suffix in ("_count", "_sum"):
+                if f"{m}{suffix}" in names:
+                    ok(f"{m}{suffix}")
+                else:
+                    stem = re.sub(r"^moja_(ml_|cl_|qs_|als_)?", "", m)
+                    cands = sorted({n[:-len(suffix)] for n in moja if n.endswith(suffix)
+                                    and n[:-len(suffix)].endswith(stem)})
+                    bad(f"{m}{suffix} not found" +
+                        (f"; candidates: {', '.join(cands)}" if cands else "; no similar metric"))
+            if m in prom.legs().values() and f"{m}_bucket" not in names:
+                bad(f"{m} has no _bucket series: latency percentiles cannot be computed")
+        if cfg["service_impact"]["enabled"]:
+            service_metrics = ["kube_deployment_status_replicas_available", "kube_deployment_spec_replicas",
+                               "kube_statefulset_status_replicas_ready", "kube_statefulset_replicas",
+                               "kube_pod_container_status_restarts_total", "kube_pod_owner",
+                               "kube_replicaset_owner"]
+            if cfg["service_impact"]["istio"]["enabled"]:
+                service_metrics.extend(["istio_requests_total", "istio_request_duration_milliseconds_bucket"])
+            missing = [metric for metric in service_metrics if metric not in names]
+            if missing:
+                bad(f"Challenge 3 metrics missing: {', '.join(missing)}")
             else:
-                stem = re.sub(r"^moja_(ml_|cl_|qs_|als_)?", "", m)
-                cands = sorted({n[:-6] for n in moja if n.endswith("_count") and n[:-6].endswith(stem)})
-                bad(f"{m} not found" + (f"; candidates: {', '.join(cands)}" if cands else "; no similar metric"))
-        if f"{cfg['metrics']['transfer_e2e']}_bucket" not in names and f"{cfg['metrics']['transfer_e2e']}_count" in names:
-            bad(f"{cfg['metrics']['transfer_e2e']} has no _bucket series: percentiles cannot be computed")
+                ok("Challenge 3 kube-state-metrics and configured Istio metric names are present")
     except GrafanaError as e:
         bad(f"cannot list metric names: {e}")
     pw = cfg["participant_watch"]
@@ -220,7 +239,8 @@ def check(cfg, gf, out=print):
             bad(f"{pw['admin_api_url']} is required when participant_watch.source is admin_api")
 
     out("\nCentral ledger database")
-    try:
+    if cfg["ledger_db"]["enabled"]:
+      try:
         res = gf.query([{"refId": "T", "datasource": sql_ds, "rawSql": Sql.tables_present(), "format": "table"},
                         {"refId": "K", "datasource": sql_ds, "rawSql": Sql.clock_check(), "format": "table"}])
         present = {r.get("table_name") or r.get("TABLE_NAME") for r in frame_rows(res.get("T"))}
@@ -245,10 +265,12 @@ def check(cfg, gf, out=print):
                 (ok if age < 600 else warn)(f"last transfer state change {age / 60:.1f} min ago")
             else:
                 warn("no transfer state changes found yet")
-    except GrafanaError as e:
+      except GrafanaError as e:
         bad(f"cannot query the central ledger: {e}")
+    else:
+        out("  [info] central-ledger MySQL checks are disabled in this profile")
 
-    if admin_url:
+    if admin_url and cfg["ledger_db"]["enabled"]:
         out("\nRead-only admin API / ledger cross-check")
         try:
             api_snapshot = _admin_api_snapshot(
@@ -276,15 +298,21 @@ def check(cfg, gf, out=print):
 
     out("\nTraffic in the last 10 minutes")
     try:
-        sql = Sql(cfg["states"])
-        res = gf.query([{"refId": "F", "datasource": sql_ds, "format": "table",
-                         "rawSql": sql.failure_summary(Sql.window(10))},
-                        {"refId": "S", "datasource": prom_ds, "instant": True, "range": False,
-                         "expr": Prom(cfg["metrics"]).samples("10m")}])
-        r = (frame_rows(res.get("F")) or [{}])[0]
-        out(f"         ledger: completed={r.get('completed')} failed={r.get('failed')} failure%={r.get('failure_pct')}")
+        traffic_queries = []
+        if cfg["ledger_db"]["enabled"]:
+            sql = Sql(cfg["states"])
+            traffic_queries.append({"refId": "F", "datasource": sql_ds, "format": "table",
+                                    "rawSql": sql.failure_summary(Sql.window(10))})
+        traffic_queries.append({"refId": "S", "datasource": prom_ds, "instant": True, "range": False,
+                                "expr": Prom(cfg["metrics"]).samples("10m", "prepare")})
+        res = gf.query(traffic_queries)
+        if cfg["ledger_db"]["enabled"]:
+            r = (frame_rows(res.get("F")) or [{}])[0]
+            out(f"         ledger: completed={r.get('completed')} failed={r.get('failed')} failure%={r.get('failure_pct')}")
+        else:
+            r = {}
         s = frame_scalar(res.get("S"))
-        out(f"         prometheus: successful transfer timings={s}")
+        out(f"         prometheus: successful prepare-leg samples={s}")
         if not r.get("completed") and not s:
             warn("no traffic: start the load generator before taking a baseline")
     except GrafanaError as e:
@@ -303,50 +331,73 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
     win = f"{mins}m"
     g = cfg["grafana"]
     prom_ds = {"type": "prometheus", "uid": g["prometheus_uid"]}
-    sql_ds = {"type": "mysql", "uid": g["mysql_uid"]}
-    prom, sql = Prom(cfg["metrics"]), Sql(cfg["states"])
+    prom, sql = Prom(cfg["metrics"], cfg["service_impact"]), Sql(cfg["states"])
     q = float(cfg["latency"]["quantile"])
 
     def pq(ref, expr):
         return {"refId": ref, "datasource": prom_ds, "expr": expr, "instant": True, "range": False}
 
-    queries = [pq("P95", prom.quantile_over(q, win)), pq("P50", prom.quantile_over(0.5, win)),
-               pq("N", prom.samples(win)), pq("CB", prom.callback_avg_over(win)),
-               pq("CBD", prom.callback_avg_over(win, by_dest=True)),
-               pq("CBF", prom.callback_failure_pct(
-                   win, cfg["participant_watch"]["responsiveness"]["callback_min_attempts"])),
-               pq("PWR", f"deriv(hub_participant_position[{win}]) * 60")]
+    queries = []
+    for leg in prom.legs():
+        queries.append(pq(f"P95_{leg}", prom.leg_quantile_over(leg, q, win)))
+        queries.append(pq(f"N_{leg}", prom.samples(win, leg)))
+    queries += [pq("CB", prom.callback_avg_over(win)),
+                pq("CBD", prom.callback_avg_over(
+                    win, by_dest=True,
+                    min_attempts=cfg["participant_watch"]["responsiveness"]["callback_min_attempts"])),
+                pq("CBF", prom.callback_failure_pct(
+                    win, cfg["participant_watch"]["responsiveness"]["callback_min_attempts"])),
+                pq("PWR", f"deriv(hub_participant_position[{win}]) * 60")]
     queries += [pq(f"PH_{p}", prom.phase_avg_over(p, win)) for p in cfg["metrics"]["phases"]]
+    service_refs = {}
+    if cfg["service_impact"]["enabled"] and cfg["service_impact"]["istio"]["enabled"]:
+        for i, item in enumerate(cfg["service_impact"]["istio"]["workloads"]):
+            ref = f"IS{i}"
+            service_refs[item["name"]] = ref
+            queries.append(pq(ref, prom.istio_p95(item["name"], q, win, over=True)))
     res = gf.query(queries, start=end - 60, end=end)
-    led = gf.query([{"refId": "L", "datasource": sql_ds, "format": "table",
-                     "rawSql": sql.failure_summary("$__timeFilter(tsc.createdDate)")}], start=start, end=end)
-    pwled = gf.query([{"refId": "PW", "datasource": sql_ds, "format": "table",
-                       "rawSql": sql.participant_liquidity()}], start=start, end=end)
-    pwstuck = gf.query([{"refId": "PWS", "datasource": sql_ds, "format": "table",
-                         "rawSql": sql.participant_stuck(
-                             Sql.window(cfg["participant_watch"]["responsiveness"]["window_minutes"]),
-                             cfg["participant_watch"]["responsiveness"]["stuck_reserved_seconds"])}],
-                       start=start, end=end)
-    r = (frame_rows(led.get("L")) or [{}])[0]
-    completed, failed = int(r.get("completed") or 0), int(r.get("failed") or 0)
+    ledger_enabled = cfg["ledger_db"]["enabled"]
+    participant_rows, stuck_counts = [], {}
+    if ledger_enabled:
+        sql_ds = {"type": "mysql", "uid": g["mysql_uid"]}
+        led = gf.query([{"refId": "L", "datasource": sql_ds, "format": "table",
+                         "rawSql": sql.failure_summary("$__timeFilter(tsc.createdDate)")}], start=start, end=end)
+        pwled = gf.query([{"refId": "PW", "datasource": sql_ds, "format": "table",
+                           "rawSql": sql.participant_liquidity()}], start=start, end=end)
+        pwstuck = gf.query([{"refId": "PWS", "datasource": sql_ds, "format": "table",
+                             "rawSql": sql.participant_stuck(
+                                 Sql.window(cfg["participant_watch"]["responsiveness"]["window_minutes"]),
+                                 cfg["participant_watch"]["responsiveness"]["stuck_reserved_seconds"])}],
+                           start=start, end=end)
+        r = (frame_rows(led.get("L")) or [{}])[0]
+        completed, failed = int(r.get("completed") or 0), int(r.get("failed") or 0)
+        participant_rows = frame_rows(pwled.get("PW"))
+        stuck_counts = {row["payee"]: int(row.get("stuck_transfers") or 0)
+                        for row in frame_rows(pwstuck.get("PWS")) if row.get("payee")}
+    else:
+        completed = failed = 0
     finished = completed + failed
+    p95_by_leg = {leg: frame_scalar(res.get(f"P95_{leg}")) for leg in prom.legs()}
+    samples_by_leg = {leg: frame_scalar(res.get(f"N_{leg}")) for leg in prom.legs()}
+    p95_prepare = p95_by_leg.get("prepare")
     values = {
         "finished_transfers": finished, "completed_transfers": completed, "failed_transfers": failed,
-        "failure_pct": None if finished == 0 else round(100.0 * failed / finished, 4),
-        "latency_samples": frame_scalar(res.get("N")),
-        "p95_seconds": frame_scalar(res.get("P95")),   # the configured quantile (default p95)
-        "p50_seconds": frame_scalar(res.get("P50")),
+        "failure_pct": None if not ledger_enabled or finished == 0 else round(100.0 * failed / finished, 4),
+        "latency_samples": samples_by_leg.get("prepare"),
+        "latency_samples_by_leg": samples_by_leg,
+        "p95_seconds_by_leg": p95_by_leg,
+        "p95_seconds": p95_prepare,
         "callback_avg_seconds": frame_scalar(res.get("CB")),
         "callback_avg_seconds_by_dfsp": {k.replace("dest=", ""): round(v, 6) for k, v in frame_series(res.get("CBD")).items()},
         "phase_avg_seconds": {p: frame_scalar(res.get(f"PH_{p}")) for p in cfg["metrics"]["phases"]},
+        "istio_p95_seconds_by_service": {
+            name: frame_scalar(res.get(ref)) for name, ref in service_refs.items()},
     }
     participant_baselines = {}
     callback_times = {k.replace("dest=", ""): v for k, v in frame_series(res.get("CBD")).items()}
     callback_failures = {k.replace("dest=", ""): v for k, v in frame_series(res.get("CBF")).items()}
     position_rates = frame_series(res.get("PWR"))
-    stuck_counts = {r["payee"]: int(r.get("stuck_transfers") or 0)
-                    for r in frame_rows(pwstuck.get("PWS")) if r.get("payee")}
-    for row in frame_rows(pwled.get("PW")):
+    for row in participant_rows:
         participant = row.get("participant")
         if participant:
             values_for_participant = {
@@ -365,14 +416,18 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
             participant_baselines.setdefault(participant, {})[row.get("currency") or ""] = values_for_participant
     values["participant_watch"] = participant_baselines
     problems = []
-    if finished < int(b["min_completed_transfers"]):
+    if ledger_enabled and finished < int(b["min_completed_transfers"]):
         problems.append(f"only {finished} finished transfers in the window (need {b['min_completed_transfers']})")
-    if not values["latency_samples"]:
-        problems.append("no latency samples from Prometheus (check metric names with `check`)")
-    if values["p95_seconds"] is None:
-        problems.append("p95 could not be computed")
-    elif values["p95_seconds"] >= TOP_BUCKET_SECONDS * 0.99:
-        problems.append("p95 is at the top histogram bucket (5 s): the baseline is not reliable")
+    min_samples = int(b["min_latency_samples_per_leg"])
+    for leg in prom.legs():
+        samples = samples_by_leg.get(leg) or 0
+        p95 = p95_by_leg.get(leg)
+        if samples < min_samples:
+            problems.append(f"only {samples:g} {leg}-leg latency samples in the window (need {min_samples})")
+        if p95 is None:
+            problems.append(f"{leg}-leg p95 could not be computed")
+        elif p95 >= TOP_BUCKET_SECONDS * 0.99:
+            problems.append(f"{leg}-leg p95 is at the top histogram bucket (5 s): the baseline is not reliable")
     for p in problems:
         out(f"  [problem] {p}")
     if problems and not force:
@@ -380,7 +435,8 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
     doc = {
         "captured_at_utc": _utc(time.time()),
         "window": {"start_utc": _utc(start), "end_utc": _utc(end), "minutes": mins},
-        "source": {"grafana": gf.url, "prometheus_uid": g["prometheus_uid"], "mysql_uid": g["mysql_uid"]},
+        "source": {"grafana": gf.url, "prometheus_uid": g["prometheus_uid"],
+                   "mysql_uid": g.get("mysql_uid") if ledger_enabled else None},
         "forced": bool(problems),
         "values": values,
         "notes": "Measured from real sandbox traffic over the window above. "
@@ -391,7 +447,8 @@ def baseline(cfg, gf, end=None, start=None, force=False, out=print):
         f.write("# Written by `switchpulse.py baseline`. Re-run to replace; do not edit by hand.\n")
         yaml.safe_dump(doc, f, sort_keys=False)
     out(f"Baseline saved to {path}")
-    out(f"  finished={finished} failure%={values['failure_pct']} p95={values['p95_seconds']} p50={values['p50_seconds']}")
+    out(f"  finished={finished} failure%={values['failure_pct']} "
+        + ", ".join(f"{leg} p95={p95_by_leg[leg]} samples={samples_by_leg[leg]}" for leg in prom.legs()))
     return doc
 
 
@@ -410,32 +467,85 @@ def _contact_settings(cp):
     return dict(cp, settings=out)
 
 
+def _write_deploy_fallback(cfg, dash, rules, out):
+    build = cfg.path("build")
+    os.makedirs(build, exist_ok=True)
+    dashboard_path = os.path.join(build, "dashboard-import.json")
+    rules_path = os.path.join(build, "alert-rules.json")
+    with open(dashboard_path, "w", encoding="utf-8") as f:
+        json.dump(dash, f, indent=2, ensure_ascii=False)
+    with open(rules_path, "w", encoding="utf-8") as f:
+        json.dump(rules, f, indent=2, ensure_ascii=False)
+    out(f"Grafana refused deployment; no successful deployment is claimed. Manual files:")
+    out(f"  Dashboard import JSON: {dashboard_path}")
+    out(f"  Alert rule definitions: {rules_path}")
+    out("Manual steps:")
+    out(f"  1. In Grafana, import dashboard-import.json into the existing folder UID {cfg.folder_uid}.")
+    out("  2. Open Alerting > Alert rules > New alert rule and recreate each rule below in that folder.")
+    for rule in rules:
+        query = rule["data"][0]["model"].get("expr") or rule["data"][0]["model"].get("rawSql", "")
+        out(f"     - {rule['title']} [{rule['uid']}], pending {rule['for']}: {query}")
+    out("  3. Preserve each rule's configured labels, annotations, evaluation interval and no-data behavior.")
+    contact = cfg["grafana"].get("contact_point", {})
+    mode = contact.get("mode", "create")
+    if mode == "create":
+        out(f"  4. If authorized, create contact point '{contact['name']}' in Grafana using your private channel settings.")
+        out("     Do not put webhook URLs or other secrets in the repository or CLI output.")
+    elif mode == "existing":
+        out(f"  4. Select the existing contact point '{contact['name']}' for the rules.")
+    else:
+        out("  4. Keep notification policies unchanged; default-policy rules use the existing default route.")
+    return False
+
+
 def deploy(cfg, gf, dry_run=False, out=print):
     if not cfg.datasource_uids_set():
-        raise ValueError("set grafana.prometheus_uid and grafana.mysql_uid first (see `switchpulse.py check`)")
+        needed = "grafana.prometheus_uid"
+        if cfg["ledger_db"]["enabled"]:
+            needed += " and grafana.mysql_uid"
+        raise ValueError(f"set {needed} first (see `switchpulse.py check`)")
     r = Renderer(cfg, gf.url)
-    dash, rules, cp = r.dashboard(), r.rules(), r.contact_point()
-    cp = _contact_settings(cp)
-    folder_title = f"{cfg['grafana']['folder']} ({cfg.team})"
+    dash, rules = r.dashboard(), r.rules()
+    cp_config = cfg["grafana"].get("contact_point", {})
+    mode = cp_config.get("mode", "create")
+    cp = _contact_settings(r.contact_point()) if mode == "create" else None
+    folder_title = cfg["grafana"]["folder"]
     out(f"Target {gf.url}  folder '{folder_title}'  dashboard {dash['uid']}  {len(rules)} rules")
     if dry_run:
         out("dry run: nothing changed")
-        return
-    out(f"  folder: {gf.ensure_folder(cfg.folder_uid, folder_title)}")
-    out(f"  contact point '{cp['name']}': {gf.upsert_contact_point(cp)}")
-    res = gf.put_dashboard(dash, cfg.folder_uid, f"switchpulse deploy {_utc(time.time())}")
-    out(f"  dashboard: {res.get('status', 'ok')} {gf.url}{res.get('url', '')}")
-    wanted = {x["uid"] for x in rules}
-    for rule in rules:
-        out(f"  rule {rule['uid']}: {gf.upsert_rule(rule)}")
-    existing = gf.get("/api/v1/provisioning/alert-rules").json()
-    for e in existing:
-        if e.get("ruleGroup") == cfg.rule_group and e.get("folderUID") == cfg.folder_uid and e["uid"] not in wanted:
-            gf.delete_rule(e["uid"])
-            out(f"  rule {e['uid']}: removed (no longer generated)")
-    gf.set_group_interval(cfg.folder_uid, cfg.rule_group, 30)
-    out("  rule group evaluation interval: 30s")
-    out("Done. Notification policies were not changed: rules route straight to the contact point.")
+        return True
+    try:
+        folder = gf.require_folder(cfg.folder_uid)
+        if folder.get("uid") != cfg.folder_uid:
+            raise GrafanaError(f"folder UID {cfg.folder_uid} did not resolve to the requested existing folder")
+        out(f"  existing folder: {folder.get('title', folder_title)} ({cfg.folder_uid})")
+        if mode == "existing":
+            contact_points = gf.get("/api/v1/provisioning/contact-points").json()
+            name = cp_config["name"]
+            if not any(point.get("name") == name for point in contact_points):
+                raise GrafanaError(f"configured existing contact point {name!r} was not found")
+            out(f"  contact point '{name}': verified existing; unchanged")
+        elif mode == "create":
+            out(f"  contact point '{cp['name']}': {gf.upsert_contact_point(cp)}")
+        else:
+            out("  contact point: default policy (notification policies unchanged)")
+        res = gf.put_dashboard(dash, cfg.folder_uid, f"switchpulse deploy {_utc(time.time())}")
+        out(f"  dashboard: {res.get('status', 'ok')} {gf.url}{res.get('url', '')}")
+        wanted = {x["uid"] for x in rules}
+        for rule in rules:
+            out(f"  rule {rule['uid']}: {gf.upsert_rule(rule)}")
+        existing = gf.get("/api/v1/provisioning/alert-rules").json()
+        for e in existing:
+            if e.get("ruleGroup") == cfg.rule_group and e.get("folderUID") == cfg.folder_uid and e["uid"] not in wanted:
+                gf.delete_rule(e["uid"])
+                out(f"  rule {e['uid']}: removed (no longer generated)")
+        gf.set_group_interval(cfg.folder_uid, cfg.rule_group, 30)
+        out("  rule group evaluation interval: 30s")
+        out("Done. Notification policies were not changed.")
+        return True
+    except GrafanaError as exc:
+        out(f"Grafana API operation failed: {exc}")
+        return _write_deploy_fallback(cfg, dash, rules, out)
 
 
 # ==================================================================== incident

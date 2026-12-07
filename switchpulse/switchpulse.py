@@ -67,8 +67,7 @@ def main(argv=None):
             print("Next: python switchpulse.py deploy   (thresholds and baseline lines are recalculated)")
             return 0
         if a.cmd == "deploy":
-            deploy(cfg, gf, dry_run=a.dry_run)
-            return 0
+            return 0 if deploy(cfg, gf, dry_run=a.dry_run) else 1
         if a.cmd == "incident":
             text = incident(cfg, gf, a.minutes, participant=a.participant)
             if a.out:

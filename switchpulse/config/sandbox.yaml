@@ -1,7 +1,12 @@
-# Overlay for the shared hackathon Grafana (python switchpulse.py --profile sandbox ...).
-# 1. Set a team id no other team uses.
-# 2. Run `python switchpulse.py --profile sandbox check` and paste the data source UIDs.
-team: switchpulse
+# Overlay for the shared hackathon Grafana.
+team: team2
+
 grafana:
-  prometheus_uid: CHANGE_ME
-  mysql_uid: CHANGE_ME
+  folder: hackathon-team2
+  folder_uid: dg69bzj32mnswb
+  prometheus_uid: 3bf3714b-080d-41f7-9420-a94167b41236
+  contact_point:
+    mode: default-policy
+
+ledger_db:
+  enabled: false

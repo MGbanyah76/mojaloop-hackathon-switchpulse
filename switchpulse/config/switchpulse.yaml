@@ -11,35 +11,38 @@ grafana:
   # to list the data sources and their UIDs, then paste them here.
   prometheus_uid: CHANGE_ME
   mysql_uid: CHANGE_ME
-  # Contact point that receives SwitchPulse alerts (created by `deploy`).
   contact_point:
+    mode: create            # create | existing | default-policy
     name: switchpulse-support
     type: webhook            # webhook | email | slack
     # The address/URL is read from the environment, never stored here:
     #   webhook -> ALERT_WEBHOOK_URL, email -> ALERT_EMAIL_ADDRESSES, slack -> ALERT_SLACK_URL
 
-# Mojaloop metric names. They differ between Mojaloop versions and deployments
-# (Helm uses prefix "moja_", source defaults use "moja_ml_", "moja_cl_", ...).
-# `python switchpulse.py check` shows which ones exist on your Prometheus.
+# Mojaloop metric names confirmed in the current sandbox.
 metrics:
-  # end-to-end transfer time histogram (ml-api-adapter notification handler)
-  transfer_e2e: moja_ml_tx_transfer
-  # per-phase histograms used to locate the probable source of latency
+  latency_legs:
+    - name: prepare
+      metric: moja_ml_tx_transfer_prepare
+    - name: fulfil
+      metric: moja_ml_tx_transfer_fulfil
   phases:
-    discovery: moja_ing_getPartiesByTypeAndID        # account-lookup-service, GET /parties
-    agreement: moja_quotes_post                       # quoting-service, POST /quotes
-    transfer_prepare: moja_ml_tx_transfer_prepare     # prepare leg (payer -> hub -> payee)
-    ledger_position: moja_transfer_position           # central-ledger position handler
-    transfer_fulfil: moja_ml_tx_transfer_fulfil       # fulfil leg (payee -> hub -> payer)
+    discovery: moja_als_ing_getPartiesByTypeAndID
+    transfer_prepare: moja_ml_tx_transfer_prepare
+    transfer_fulfil: moja_ml_tx_transfer_fulfil
   # hub -> DFSP callback delivery, labelled by destination DFSP (label `dest`)
   callback_delivery: moja_ml_notification_event_delivery
-  # transfer requests received by the hub API (volume)
-  transfer_requests: moja_ml_transfer_prepare
+  # Count prepare-leg transfers; this is not end-to-end request volume.
+  transfer_requests: moja_ml_tx_transfer_prepare
+
+# Disable central-ledger SQL panels/rules when no database source is available.
+ledger_db:
+  enabled: true
 
 # Baseline: normal behaviour measured from real sandbox traffic.
 baseline:
   observation_minutes: 20        # length of the normal-load window to measure
   min_completed_transfers: 50    # refuse to save a baseline with less traffic than this
+  min_latency_samples_per_leg: 50
   file: config/baseline.yaml     # written by `python switchpulse.py baseline`
 
 # Event 1: increasing transaction failure rate (source: central_ledger database)
@@ -102,6 +105,332 @@ participant_watch:
     participant_down: 1m
     blind: 2m
   admin_api_url: SWITCHPULSE_ADMIN_API_URL
+
+# Challenge 3: deployment health and service impact. Deployment/StatefulSet
+# names and kube-state-metrics/Istio metric availability were verified read-only
+# in the sandbox. Relationships marked "assumed" are architectural proposals,
+# not live dependency traces; keep them visibly flagged until facilitators verify.
+service_impact:
+  enabled: true
+  namespace: mojaloop
+  restart_window: 10m
+  blind_pending_for: 2m
+  down_pending_for: 30s
+  degraded_pending_for: 1m
+  runbook_base_url: https://github.com/MGbanyah76/mojaloop-hackathon-switchpulse/blob/main/switchpulse/docs/RUNBOOK.md
+  latency_sources:
+    phases:
+      discovery: moja-account-lookup-service
+      transfer_prepare: moja-ml-api-adapter-service
+      transfer_fulfil: moja-ml-api-adapter-service
+    callback_component: moja-ml-api-adapter-handler-notification
+  istio:
+    enabled: true
+    namespace: mojaloop
+    workloads:
+      - name: moja-account-lookup-service
+        component: moja-account-lookup-service
+      - name: moja-centralledger-service
+        component: moja-centralledger-service
+      - name: moja-quoting-service
+        component: moja-quoting-service
+      - name: mfi-account-oracle
+        component: mfi-account-oracle
+      - name: moja-ml-testing-toolkit-frontend
+        component: moja-ml-testing-toolkit-frontend
+  # Loki stream labels are known, but the per-service error query has not been
+  # re-verified in this implementation phase; do not use logs as a signal yet.
+  loki:
+    enabled: false
+  components:
+    - name: moja-account-lookup-service
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery]
+      severity: critical
+      runbook: moja-account-lookup-service
+      mapping_status: assumed
+      expected: true
+    - name: moja-account-lookup-service-admin
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery]
+      severity: warning
+      runbook: moja-account-lookup-service-admin
+      mapping_status: assumed
+      expected: true
+    - name: moja-als-msisdn-oracle
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery]
+      severity: warning
+      runbook: moja-als-msisdn-oracle
+      mapping_status: assumed
+      expected: true
+    - name: moja-quoting-service
+      kind: deployment
+      namespace: mojaloop
+      flows: [agreement]
+      severity: critical
+      runbook: moja-quoting-service
+      mapping_status: assumed
+      expected: true
+    - name: moja-quoting-service-handler
+      kind: deployment
+      namespace: mojaloop
+      flows: [agreement]
+      severity: critical
+      runbook: moja-quoting-service-handler
+      mapping_status: assumed
+      expected: true
+    - name: moja-transaction-requests-service
+      kind: deployment
+      namespace: mojaloop
+      flows: [agreement]
+      severity: warning
+      runbook: moja-transaction-requests-service
+      mapping_status: assumed
+      expected: true
+    - name: moja-ml-api-adapter-service
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: critical
+      runbook: moja-ml-api-adapter-service
+      mapping_status: assumed
+      expected: true
+    - name: moja-ml-api-adapter-handler-notification
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: critical
+      runbook: moja-ml-api-adapter-handler-notification
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralledger-service
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery, agreement, transfer, settlement]
+      severity: critical
+      runbook: moja-centralledger-service
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralledger-handler-admin-transfer
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: warning
+      runbook: moja-centralledger-handler-admin-transfer
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralledger-handler-transfer-prepare
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: critical
+      runbook: moja-centralledger-handler-transfer-prepare
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralledger-handler-transfer-fulfil
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: critical
+      runbook: moja-centralledger-handler-transfer-fulfil
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralledger-handler-transfer-get
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: warning
+      runbook: moja-centralledger-handler-transfer-get
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralledger-handler-timeout
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: warning
+      runbook: moja-centralledger-handler-timeout
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralledger-handler-transfer-position
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: warning
+      runbook: moja-centralledger-handler-transfer-position
+      mapping_status: assumed
+      expected: false
+    - name: moja-handler-pos-batch
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: warning
+      runbook: moja-handler-pos-batch
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralsettlement-service
+      kind: deployment
+      namespace: mojaloop
+      flows: [settlement]
+      severity: critical
+      runbook: moja-centralsettlement-service
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralsettlement-handler-deferredsettlement
+      kind: deployment
+      namespace: mojaloop
+      flows: [settlement]
+      severity: critical
+      runbook: moja-centralsettlement-handler-deferredsettlement
+      mapping_status: assumed
+      expected: true
+    - name: moja-centralsettlement-handler-rules
+      kind: deployment
+      namespace: mojaloop
+      flows: [settlement]
+      severity: critical
+      runbook: moja-centralsettlement-handler-rules
+      mapping_status: assumed
+      expected: true
+    - name: reporting-aggregator-svc
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer, settlement]
+      severity: warning
+      runbook: reporting-aggregator-svc
+      mapping_status: assumed
+      expected: true
+    - name: moja-simulator
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: warning
+      runbook: moja-simulator
+      mapping_status: assumed
+      expected: true
+    - name: moja-ml-testing-toolkit-frontend
+      kind: deployment
+      namespace: mojaloop
+      flows: [transfer]
+      severity: warning
+      runbook: moja-ml-testing-toolkit-frontend
+      mapping_status: assumed
+      expected: true
+    - name: merchant-registry-acquirer-frontend-deployment
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery]
+      severity: warning
+      runbook: merchant-registry-acquirer-frontend-deployment
+      mapping_status: assumed
+      expected: true
+    - name: merchant-registry-acquirer-backend-deployment
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery]
+      severity: warning
+      runbook: merchant-registry-acquirer-backend-deployment
+      mapping_status: assumed
+      expected: true
+    - name: merchant-registry-registry-oracle-deployment
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery]
+      severity: warning
+      runbook: merchant-registry-registry-oracle-deployment
+      mapping_status: assumed
+      expected: true
+    - name: mfi-account-oracle
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery]
+      severity: warning
+      runbook: mfi-account-oracle
+      mapping_status: assumed
+      expected: true
+    - name: mojaloop-kafka-entity-operator
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery, agreement, transfer, settlement]
+      severity: critical
+      runbook: mojaloop-kafka-entity-operator
+      mapping_status: assumed
+      expected: true
+    - name: mojaloop-kafka-cruise-control
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery, agreement, transfer, settlement]
+      severity: warning
+      runbook: mojaloop-kafka-cruise-control
+      mapping_status: assumed
+      expected: true
+    - name: mojaloop-kafka-kafka-exporter
+      kind: deployment
+      namespace: mojaloop
+      flows: [discovery, agreement, transfer, settlement]
+      severity: warning
+      runbook: mojaloop-kafka-kafka-exporter
+      mapping_status: assumed
+      expected: true
+    - name: central-ledger-db-haproxy
+      kind: statefulset
+      namespace: mojaloop-db
+      flows: [discovery, agreement, transfer, settlement]
+      severity: critical
+      runbook: central-ledger-db-haproxy
+      mapping_status: assumed
+      expected: true
+    - name: central-ledger-db-pxc
+      kind: statefulset
+      namespace: mojaloop-db
+      flows: [discovery, agreement, transfer, settlement]
+      severity: critical
+      runbook: central-ledger-db-pxc
+      mapping_status: assumed
+      expected: true
+    - name: account-lookup-db-haproxy
+      kind: statefulset
+      namespace: mojaloop-db
+      flows: [discovery]
+      severity: critical
+      runbook: account-lookup-db-haproxy
+      mapping_status: assumed
+      expected: true
+    - name: account-lookup-db-pxc
+      kind: statefulset
+      namespace: mojaloop-db
+      flows: [discovery]
+      severity: critical
+      runbook: account-lookup-db-pxc
+      mapping_status: assumed
+      expected: true
+    - name: mfi-account-oracle-db-haproxy
+      kind: statefulset
+      namespace: mojaloop-db
+      flows: [discovery]
+      severity: warning
+      runbook: mfi-account-oracle-db-haproxy
+      mapping_status: assumed
+      expected: true
+    - name: mfi-account-oracle-db-pxc
+      kind: statefulset
+      namespace: mojaloop-db
+      flows: [discovery]
+      severity: warning
+      runbook: mfi-account-oracle-db-pxc
+      mapping_status: assumed
+      expected: true
+    - name: redis-ha-server
+      kind: statefulset
+      namespace: redis
+      flows: [discovery, agreement, transfer, settlement]
+      severity: warning
+      runbook: redis-ha-server
+      mapping_status: assumed
+      expected: true
 
 # Test traffic (tools/loadgen.py). Values that identify sandbox parties are read
 # from the environment (see .env.example) so they are not committed.

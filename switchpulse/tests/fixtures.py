@@ -148,11 +148,16 @@ class LedgerDB:
 
 # =========================================================== mock Grafana API
 class MockGrafana:
-    PROM_NAMES = ["moja_ml_tx_transfer_bucket", "moja_ml_tx_transfer_count", "moja_ml_tx_transfer_sum",
-                  "moja_ing_getPartiesByTypeAndID_count", "moja_quotes_post_count",
-                  "moja_ml_tx_transfer_prepare_count", "moja_transfer_position_count",
-                  "moja_ml_tx_transfer_fulfil_count", "moja_ml_notification_event_delivery_count",
-                  "moja_ml_transfer_prepare_count", "up"]
+    PROM_NAMES = ["moja_ml_tx_transfer_prepare_bucket", "moja_ml_tx_transfer_prepare_count",
+                  "moja_ml_tx_transfer_prepare_sum", "moja_ml_tx_transfer_fulfil_bucket",
+                  "moja_ml_tx_transfer_fulfil_count", "moja_ml_tx_transfer_fulfil_sum",
+                  "moja_als_ing_getPartiesByTypeAndID_count", "moja_als_ing_getPartiesByTypeAndID_sum",
+                  "moja_ml_notification_event_delivery_count", "moja_ml_notification_event_delivery_sum",
+                  "kube_deployment_status_replicas_available", "kube_deployment_spec_replicas",
+                  "kube_statefulset_status_replicas_ready", "kube_statefulset_replicas",
+                  "kube_pod_container_status_restarts_total", "kube_pod_owner", "kube_replicaset_owner",
+                  "istio_requests_total",
+                  "istio_request_duration_milliseconds_bucket", "up"]
 
     def __init__(self, ledger, prom_values=None, token="test-token"):
         self.ledger = ledger

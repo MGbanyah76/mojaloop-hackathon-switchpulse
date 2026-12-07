@@ -7,7 +7,9 @@ flowchart LR
   subgraph Sandbox["Shared Mojaloop sandbox (not modified by SwitchPulse)"]
     PAYER[Payer DFSP<br/>SDK scheme adapter] -->|FSPIOP| HUB
     HUB[Mojaloop hub<br/>ALS · quoting · ml-api-adapter · central-ledger] -->|FSPIOP| PAYEE[Payee DFSP<br/>SDK + simulator]
-    HUB -->|/metrics| PROM[(Prometheus)]
+    HUB -->|app metrics| PROM[(Prometheus)]
+    KSM[kube-state-metrics<br/>replicas · pod owners · restarts] --> PROM
+    ISTIO[Istio sidecars<br/>request duration · response code] --> PROM
     HUB -->|writes| DB[(central_ledger MySQL)]
   end
   subgraph Grafana["Hackathon Grafana"]
@@ -22,11 +24,26 @@ flowchart LR
   CP -->|webhook / email / Slack| SUPPORT[Operations support channel]
   CLI[switchpulse.py<br/>check · baseline · deploy · incident] -->|Grafana HTTP API| Grafana
   CFG[config/switchpulse.yaml<br/>+ baseline.yaml] --> CLI
-  LOAD[tools/loadgen.py] -->|POST /transfers| PAYER
+  LOAD[tools/loadgen.py] -->|SDK /transfers or signed Pivotal /sendmoney| PAYER
   DELAY[tools/delay_proxy.py<br/>Test B only] -.->|in front of own payee backend| PAYEE
 ```
 
-SwitchPulse adds no service to the sandbox. It reads through Grafana's existing data sources and writes only its own folder, dashboard, contact point and rules (via the Grafana API).
+SwitchPulse adds no service to the sandbox. It reads through Grafana's existing data sources and writes only its own folder, dashboard and alert rules (via the Grafana API). The sandbox's default-policy mode does not create contact points or modify notification policies.
+
+## Challenge 3: component impact
+
+The service-impact layer is config-driven in `config/switchpulse.yaml`. It maps verified
+deployment and StatefulSet names to Discovery, Agreement, Transfer and Settlement
+flows; `mapping_status: assumed` remains visible wherever the relationship is not
+confirmed. It uses kube-state-metrics `available/spec` (or `ready/spec` for
+StatefulSets), with pod-owner metrics to associate restart increases with a workload.
+An expected component with missing replica telemetry is NO DATA, never UP.
+
+Istio request duration and response-code metrics are used only for the destination
+workloads confirmed in the sandbox. The `up` series is not used as service health:
+the observed series were Envoy sidecars and did not prove the application was healthy.
+Loki error rates are currently disabled pending fresh verification of the service
+stream/query. The runbook link is generated from the component's configured anchor.
 
 ## Participant Watch architecture decision
 
@@ -39,7 +56,7 @@ The ledger source provides a current snapshot, not historical positions. Utilisa
 ## Data flow
 
 1. **Collection** — Mojaloop services already expose Prometheus metrics, and central-ledger already records every transfer state change in MySQL. SwitchPulse uses both as they are.
-2. **Baseline** — `switchpulse.py baseline` queries both sources through Grafana's `/api/ds/query` for a normal-load window and writes `config/baseline.yaml` (window, sample counts, values).
+2. **Baseline** — `switchpulse.py baseline` queries the configured Prometheus and optional ledger data through Grafana's `/api/ds/query` for a normal-load window and writes `config/baseline.yaml` (window, sample counts, phase/callback/leg values, and available Istio service p95s).
 3. **Render** — the dashboard and rules are generated from the config and baseline. Thresholds are computed once, written into the rules as numbers and shown on the dashboard.
 4. **Detection** — Grafana evaluates the rules every 30 s. A rule must stay above its threshold for `pending_for` (default 1 min) before it fires.
 5. **Notification** — each rule routes directly to the team's contact point (`notification_settings.receiver`), so the shared notification-policy tree is not modified. Grafana sends a RESOLVED message when the condition clears.
@@ -51,10 +68,13 @@ The ledger source provides a current snapshot, not historical positions. Utilisa
 |---|---|---|
 | Failure rate | `transferStateChange`: transfers whose final state in the window is `COMMITTED` vs `ABORTED_REJECTED`, `ABORTED_ERROR`, `EXPIRED_PREPARED`, `EXPIRED_RESERVED`, `FAILED`, `INVALID`; counted with `COUNT(DISTINCT transferId)` | Mojaloop's Prometheus `success` label is only false on hub processing exceptions; business failures (4001 liquidity, payee rejections, expiries) are recorded as successes there. Successful and failed counts from the same table are directly comparable. |
 | Affected transfers, participants, error codes | `transfer`, `transferParticipant` (PAYER_DFSP / PAYEE_DFSP), `participant`, `transferError` (joined on `transferId`) | Only the ledger has transfer IDs and both participants. |
-| End-to-end latency | `<transfer_e2e>_bucket{success="true"}` (ml-api-adapter, seconds) | Histogram of prepare → fulfil-notification time. |
-| Probable source | `_sum/_count` of the phase histograms: party lookup (ALS), quote (quoting-service), prepare and fulfil legs (ml-api-adapter), position (central-ledger) | Each phase compared with its own baseline. |
-| Slow participant | `<callback_delivery>{dest=...}` | The only Prometheus metric that carries a DFSP label. |
+| Transfer latency | `moja_ml_tx_transfer_prepare_bucket` and `moja_ml_tx_transfer_fulfil_bucket` | Independent prepare/fulfil p95s; the sandbox has no end-to-end transfer histogram. |
+| Phase latency | `_sum/_count` of configured phase histograms: party lookup, prepare and fulfil | Each configured phase compared with its own baseline; optional phases are skipped when absent. |
+| Slow participant | `moja_ml_notification_event_delivery_{sum,count}` | Callback timing by the verified `dest` label, gated by minimum attempts. |
 | Latency cross-check | ledger: `RECEIVED_PREPARE` → `COMMITTED` per transfer | Per corridor, but whole-second resolution. |
+| Component availability | `kube_deployment_status_replicas_available`, `kube_deployment_spec_replicas`, `kube_statefulset_status_replicas_ready`, `kube_statefulset_replicas` | Component/flow state; no application-level health claim from proxy `up`. |
+| Container restart signal | `kube_pod_container_status_restarts_total`, joined through verified pod-owner metrics | Restart increases over the configured 10-minute window. |
+| Service latency / errors | `istio_request_duration_milliseconds_bucket`, `istio_requests_total` | p95 seconds and 5xx share for verified destination workloads only. |
 
 ### Known limits
 
@@ -74,6 +94,11 @@ The ledger source provides a current snapshot, not historical positions. Utilisa
 | Slow participant (DFSP)* | callback time to a DFSP / baseline > 2 and > 0.05 s | the DFSP |
 | Monitoring blind (ledger) | no finished transfers for 10 min; also fires on no data | data source / traffic problem |
 | Monitoring blind (metrics) | no latency samples for 10 min; also fires on no data | metric name / scrape problem |
+| Component down | available replicas = 0 while desired replicas > 0, for 30 s | component, namespace, impacted flow, severity and runbook |
+| Component degraded / restarting | partial replicas or restart increase, for 1 min | component, flow, available/desired replicas and restart increase |
+| Flow impaired | a mapped component is down | flow and failed component |
+| Service-health blind | expected kube-state-metrics series missing for 2 min | missing component and data-source problem |
+| Probable latency source | a phase, DFSP or Istio service exceeds its baseline while a leg alert is active | source, mapped component state and runbook |
 
 \* created only after a baseline exists.
 

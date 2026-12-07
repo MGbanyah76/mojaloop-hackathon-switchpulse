@@ -3,7 +3,7 @@
 Authentication, from the environment:
   GRAFANA_URL     e.g. https://grafana.hackathon.paynana.org
   GRAFANA_TOKEN   service-account token (preferred), or
-  GRAFANA_USER / GRAFANA_PASSWORD   basic auth (local Grafana only)
+  GRAFANA_USER / GRAFANA_PASSWORD   basic auth (when enabled by Grafana)
 """
 import logging
 import os
@@ -89,12 +89,8 @@ class Grafana:
         raise GrafanaError("could not list metric names through Grafana")
 
     # ------------------------------------------------------------- writing
-    def ensure_folder(self, uid, title):
-        r = self._req("GET", f"/api/folders/{uid}", ok=(200, 404))
-        if r.status_code == 200:
-            return "exists"
-        self._req("POST", "/api/folders", ok=(200,), json={"uid": uid, "title": title})
-        return "created"
+    def require_folder(self, uid):
+        return self.get(f"/api/folders/{uid}").json()
 
     def put_dashboard(self, dashboard, folder_uid, message):
         body = {"dashboard": dashboard, "folderUid": folder_uid, "overwrite": True, "message": message}

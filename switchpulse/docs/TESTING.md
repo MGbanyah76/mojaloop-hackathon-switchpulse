@@ -3,22 +3,23 @@
 Two kinds of testing:
 
 1. **Automated tests** (`python -m pytest`): run anywhere, on **simulated data**. They prove the logic: queries, thresholds, no-data handling, deployment, tools.
-2. **Live scenario tests** on the sandbox (Test A and Test B below): prove detection on real Mojaloop traffic. Record the actual results and evidence in the tables.
+2. **Live scenario tests** on the sandbox: prove detection on real Mojaloop traffic. Record only actual results and evidence in the tables.
 
 Rules for live tests: only the approved sandbox and test parties; load at most 2 transfers/s unless the facilitators approve more; faults only on your own DFSPs; never present simulated data as sandbox measurements.
 
 ## 1. Automated tests — results
 
-Run on 4 December 2026, Python 3.12, in the development workspace: **30 passed, 0 failed**.
+Latest local run in this workspace: **52 passed, 0 failed** (`python -m pytest -q`).
 
 | Area | What is verified |
 |---|---|
-| SQL logic (10 tests) | failure % = failed / finished; duplicate state rows counted once; in-flight and old transfers excluded; no traffic gives NULL (not 0 %); minimum-volume gate; corridor breakdown names payer and payee; error codes found via `transferId` (and the old join shown to fail); affected-transfer filter incl. "All"; durations and slow counts per corridor; Grafana time filter and per-minute buckets |
-| Generation (8 tests) | every PromQL expression parses; every SQL statement parses as MySQL; panel IDs unique, no overlapping panels; every alert links to an existing panel; thresholds follow the baseline (1 % → 6 %, 0.4 s → 0.8 s); blind rules alert on no data, the others do not; NaN dropped; team id makes all UIDs unique; contact point holds no secret; config validation; profile overlay |
-| Commands vs mock Grafana (8 tests) | `check` passes, flags a wrong metric prefix with the right suggestion, a wrong data-source UID and a bad token; `baseline` measures and saves, refuses thin, blind or saturated windows; `deploy` creates the folder, contact point (secret from the environment), dashboard and rules, sends `X-Disable-Provenance`, never touches notification policies, is repeatable, adds and removes rules as the baseline changes, refuses without UIDs or secret; `incident` lists affected transfers and error codes |
-| Tools (4 tests) | load generator continues through party and quote acceptance, injects the failure amount at the requested fraction, logs a CSV, enforces the rate cap; delay proxy forwards body and headers, needs the token, bounds the delay, delays only matching paths, recovers at 0 ms, reports an unreachable backend |
+| SQL logic | failure % = failed / finished; duplicate state rows counted once; in-flight and old transfers excluded; no traffic gives NULL (not 0 %); minimum-volume gate; corridor breakdown names payer and payee; error codes found via `transferId`; affected-transfer filter incl. "All"; durations and slow counts per corridor; Grafana time filter and per-minute buckets |
+| Generation | every dashboard/rule PromQL expression parses; every SQL statement parses as MySQL; panel IDs unique, no overlapping panels; every alert links to an existing panel; thresholds follow the baseline; blind rules alert on no data, the others do not; NaN dropped; team id makes UIDs unique; no secrets in contact-point config; config/profile validation |
+| Challenge 3 | every component and flow query parses; unique component-flow mapping labels; expected=false exclusion; spec>0 gating; NO DATA handling; worst-state flow aggregation; component/runbook alert labels; Istio ratio guards; one runbook section per configured component |
+| Commands vs mock Grafana | `check` passes, flags a wrong metric prefix with the right suggestion, a wrong data-source UID and a bad token; `baseline` measures and saves, refuses thin, blind or saturated windows; `deploy` targets existing folders, respects contact-point mode, creates the dashboard and rules, sends `X-Disable-Provenance`, never touches notification policies, is repeatable, and writes manual fallback files on API refusal; `incident` lists affected transfers and error codes |
+| Tools | SDK/Pivotal load-generation and delay-proxy behaviors, including RS256 signing, request ordering, error logging, direction swap and rate bounds |
 
-**Limits of the automated tests:** the MySQL queries run on SQLite after automatic translation (the logic is tested, MySQL itself is not). PromQL is checked for syntax only; its results are verified in the live tests. Grafana is a mock implementing the API calls SwitchPulse uses. Grafana 11 rendering of the dashboard was not tested here.
+**Limits of the automated tests:** the MySQL queries run on SQLite after automatic translation (the logic is tested, MySQL itself is not). PromQL is checked for syntax only; Challenge 3 expressions still need live Grafana query/render verification. Grafana is a mock implementing the API calls SwitchPulse uses. Grafana 11 rendering was not tested by the automated suite.
 
 ## 2. Live preparation (once)
 
@@ -27,6 +28,8 @@ Run on 4 December 2026, Python 3.12, in the development workspace: **30 passed, 
 | P1 | `python switchpulse.py --profile sandbox check` | "All checks passed" |
 | P2 | `python switchpulse.py --profile sandbox deploy` | dashboard opens, panels show data or NO DATA (no errors) |
 | P3 | `python tools/loadgen.py --phase smoke --minutes 0.1` | transfers completed; they appear in "Completed transfers" |
+| P3a | `python tools/loadgen.py --mode pivotal --phase pivotal-smoke --once --amount 1` | one signed Pivotal transfer reaches `COMPLETED` |
+| P3b | `python tools/loadgen.py --mode pivotal --phase pivotal-load --minutes 2 --rate 0.5 --amount 1` | 60 transfers are logged; compare completions/failures and check Prometheus prepare counts |
 | P4 | Confirm with the facilitators that the payee simulator loads the example rule (amount 123 → error 4001) | one transfer of 123 fails with 4001 |
 | P5 | `python tools/loadgen.py --phase baseline --minutes 20`, then `python switchpulse.py --profile sandbox baseline`, then `deploy` | baseline saved; header shows it; no alert fired during the 20 minutes |
 
@@ -79,3 +82,27 @@ Expected evidence: warning and critical alerts precede the first `4001`/`4200` f
 Not run until the facilitators identify the team's controlled payee DFSP and approve one of the controlled fault methods.
 
 Expected evidence: the not-responding alert names the DFSP, lists affected transfer IDs, and resolves after the payee recovers. `python switchpulse.py incident --participant <DFSP>` must reproduce the affected scope.
+
+## 8. Test E — service unavailable (facilitator approval required)
+
+**Not run.** SwitchPulse must not scale, stop or delete any shared sandbox service.
+Request an agreed window and have facilitators perform the change and recovery.
+
+Suggested request:
+
+> We would like to validate SwitchPulse Challenge 3 in the shared sandbox. At a
+> time you approve, could a facilitator temporarily scale either
+> `moja-transaction-requests-service` or `moja-quoting-service-handler` in the
+> `mojaloop` namespace from 1 replica to 0 for 2 minutes, then restore it to 1?
+> Please choose the lower-impact service and confirm the exact start/end times.
+> We will observe only the Team 2 dashboard and alert state; we will not change
+> any service ourselves. Expected result: the Agreement tile becomes DOWN, the
+> component alert names the service and Agreement flow with a runbook link, and
+> the alert resolves after recovery. If this is not permitted, we will not inject
+> the fault and will demonstrate only the latency-source path using our controlled
+> DFSP after separate approval.
+
+Record the facilitator, approval, UTC timestamps, observed tile/rule state, resolved
+time and screenshots in `evidence/`. The service-to-flow relationships are
+configuration proposals; keep any unconfirmed mapping marked as assumed. No simulated
+data is presented as a live outage result.

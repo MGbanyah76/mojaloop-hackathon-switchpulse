@@ -10,15 +10,17 @@ import sqlglot
 import yaml
 
 from pulse.config import Config, ConfigError
+from pulse.queries import Prom
 from pulse.render import Renderer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 BASELINE = {"window": {"start_utc": "2026-12-07 10:00:00", "end_utc": "2026-12-07 10:20:00", "minutes": 20},
-            "values": {"finished_transfers": 1200, "failure_pct": 1.0, "p95_seconds": 0.4, "p50_seconds": 0.2,
+            "values": {"finished_transfers": 1200, "failure_pct": 1.0,
+                       "p95_seconds_by_leg": {"prepare": 0.4, "fulfil": 0.3},
                        "callback_avg_seconds": 0.05,
-                       "phase_avg_seconds": {"discovery": 0.03, "agreement": 0.04, "transfer_prepare": 0.08,
-                                             "ledger_position": 0.01, "transfer_fulfil": 0.06}}}
+                       "phase_avg_seconds": {"discovery": 0.03, "transfer_prepare": 0.08,
+                                             "transfer_fulfil": 0.06}}}
 
 
 def make_cfg(tmp_path, baseline=None, **over):
@@ -95,11 +97,13 @@ def test_thresholds_follow_baseline(tmp_path):
     assert cfg.failure_threshold() == 5.0 and cfg.latency_threshold() == 0.5      # configured minimums
     cfg = make_cfg(tmp_path, BASELINE)
     assert cfg.failure_threshold() == 6.0        # baseline 1 % + margin 5
-    assert cfg.latency_threshold() == 0.8        # baseline 0.4 s x factor 2
+    assert cfg.latency_threshold("prepare") == 0.8
+    assert cfg.latency_threshold("fulfil") == 0.6
     rules = {r["title"]: r for r in Renderer(cfg).rules()}
     th = lambda t: rules[t]["data"][2]["model"]["conditions"][0]["evaluator"]["params"][0]  # noqa: E731
     assert th("SwitchPulse: transfer failure rate above threshold") == 6.0
-    assert th("SwitchPulse: transfer latency above threshold") == 0.8
+    assert th("SwitchPulse: prepare leg latency above threshold") == 0.8
+    assert th("SwitchPulse: fulfil leg latency above threshold") == 0.6
 
 
 def test_participant_alerts_use_configured_thresholds_and_scoped_labels(tmp_path):
@@ -147,6 +151,136 @@ def test_contact_point_never_contains_secrets(tmp_path):
     assert cp["settings"]["url"] == "${ALERT_WEBHOOK_URL}"
 
 
+def test_sandbox_omits_ledger_queries_and_uses_default_policy(tmp_path):
+    cfg = make_cfg(tmp_path, ledger_db={"enabled": False})
+    cfg.d["grafana"]["contact_point"]["mode"] = "default-policy"
+    renderer = Renderer(cfg)
+    dash, rules = renderer.dashboard(), renderer.rules()
+    panels = dash["panels"]
+    ledger_row = next(p for p in panels if p.get("title", "").startswith("Needs central-ledger database"))
+    assert ledger_row["collapsed"] is True
+    assert "central_ledger" in ledger_row["panels"][0]["options"]["content"]
+    assert not any("rawSql" in target for panel, target in all_targets(dash))
+    assert not any("rawSql" in rule["data"][0]["model"] for rule in rules)
+    assert all("notification_settings" not in rule for rule in rules)
+    assert {rule["labels"].get("leg") for rule in rules if rule["labels"]["event"] == "latency"} == {
+        "prepare", "fulfil"}
+
+
+def test_optional_phases_are_not_rendered_when_unconfigured(tmp_path):
+    cfg = make_cfg(tmp_path)
+    cfg.d["metrics"]["phases"] = {}
+    dash, rules = Renderer(cfg).dashboard(), Renderer(cfg).rules()
+    titles = {panel.get("title") for panel in dash["panels"]}
+    assert "Hub processing errors by phase" not in titles
+    assert "Slowdown by phase (× its own baseline)" not in titles
+    assert "Time spent per phase" not in titles
+    assert "SwitchPulse: payment phase slower than baseline" not in {rule["title"] for rule in rules}
+
+
+def test_service_impact_queries_cover_configured_components_and_flows(tmp_path):
+    cfg = make_cfg(tmp_path)
+    prom = Prom(cfg["metrics"], cfg["service_impact"])
+    state = prom.component_state("10m")
+    availability = prom.component_availability()
+    restarts = prom.component_restarts("10m")
+    for expr in (state, availability, restarts):
+        promql_parser.parse(expr)
+    for flow in ("discovery", "agreement", "transfer", "settlement"):
+        expr = prom.flow_status(flow, "10m")
+        promql_parser.parse(expr)
+        assert "max by (flow)" in expr
+    expected_pairs = {
+        f'{component["name"]}|{flow}'
+        for component in cfg["service_impact"]["components"] if component["expected"]
+        for flow in component["flows"]
+    }
+    assert len(expected_pairs) == sum(
+        len(component["flows"]) for component in cfg["service_impact"]["components"] if component["expected"])
+    assert all(component["name"] in availability for component in cfg["service_impact"]["components"]
+               if component["expected"])
+    for flow in ("discovery", "agreement", "transfer", "settlement"):
+        assert f'"$1|{flow}"' in availability
+    assert "moja-centralledger-handler-transfer-position" not in state
+    assert "absent(" in prom.component_state("10m", "NO DATA")
+    assert '"NO DATA"' in prom.component_state("10m", "NO DATA")
+    assert "kube_deployment_spec_replicas" in state and "> 0" in state
+
+
+def test_service_impact_rules_name_scope_and_runbook(tmp_path):
+    cfg = make_cfg(tmp_path, ledger_db={"enabled": False})
+    cfg.d["grafana"]["contact_point"]["mode"] = "default-policy"
+    rules = {rule["title"]: rule for rule in Renderer(cfg).rules()}
+    component_down = rules["SwitchPulse: component down"]
+    assert component_down["labels"]["component"] == "{{ $labels.component }}"
+    assert component_down["labels"]["flow"] == "{{ $labels.flow }}"
+    assert component_down["labels"]["namespace"] == "{{ $labels.namespace }}"
+    assert component_down["annotations"]["runbook_url"].endswith("#{{ $labels.runbook }}")
+    assert {"D", "E", "F", "G", "H", "I"} <= {
+        item["refId"] for item in component_down["data"]}
+    assert "SwitchPulse: service health feed blind" in rules
+    assert "SwitchPulse: flow impaired by component failure" in rules
+    assert "SwitchPulse: component degraded or restarting" in rules
+    assert "SwitchPulse: probable latency source" not in rules  # no baseline in this fixture
+    assert all("rawSql" not in rule["data"][0]["model"] for rule in rules.values())
+    assert all("notification_settings" not in rule for rule in rules.values())
+
+
+def test_service_impact_promql_and_mapping_validation(tmp_path):
+    cfg = make_cfg(tmp_path)
+    prom = Prom(cfg["metrics"], cfg["service_impact"])
+    for expr in (
+            prom.istio_p95("moja-account-lookup-service", 0.95, "5m"),
+            prom.istio_5xx_pct("5m"),
+            prom.probable_sources(
+                "5m", BASELINE["values"]["phase_avg_seconds"],
+                {"wallet2": 0.05}, {"moja-account-lookup-service": 0.2},
+                2, 0.05, 10)):
+        if expr:
+            promql_parser.parse(expr)
+    no_traffic_guard = prom.istio_5xx_pct("5m")
+    assert "and (sum by (destination_workload)" in no_traffic_guard
+
+    bad = copy.deepcopy(cfg.d)
+    bad["service_impact"]["components"][0]["flows"] = ["unknown"]
+    with pytest.raises(ConfigError, match="unknown flow"):
+        Config(bad, ROOT)
+    bad = copy.deepcopy(cfg.d)
+    bad["service_impact"]["components"][0]["runbook"] = ""
+    with pytest.raises(ConfigError, match="runbook anchor"):
+        Config(bad, ROOT)
+
+
+def test_runbook_sections_cover_every_configured_component():
+    cfg = Config.load(profile="sandbox", root=ROOT)
+    with open(os.path.join(ROOT, "docs", "RUNBOOK.md"), encoding="utf-8") as f:
+        runbook = f.read()
+    for component in cfg["service_impact"]["components"]:
+        assert f"## `{component['name']}` {{#{component['runbook']}}}" in runbook
+
+
+def test_callback_panels_gate_low_attempts_and_show_no_traffic(tmp_path):
+    dash = Renderer(make_cfg(tmp_path)).dashboard()
+    panels = {panel["title"]: panel for panel in dash["panels"]}
+    callback = panels["DFSP response time to hub callbacks"]["targets"][0]["expr"]
+    status = panels["Participant responsiveness status"]["targets"][0]["expr"]
+    assert ">= 10" in callback
+    assert '"Responding"' in status and '"NO TRAFFIC"' in status
+
+
+def test_prometheus_ratios_are_suppressed_without_traffic(tmp_path):
+    cfg = make_cfg(tmp_path)
+    prom = Prom(cfg["metrics"])
+    average = prom.phase_avg("discovery", "2m")
+    callback_failures = prom.callback_failure_pct("5m", 10)
+    assert "/ (sum(rate(moja_als_ing_getPartiesByTypeAndID_count[2m])) > 0)" in average
+    assert "or on (dest) (0 * sum by (dest)(increase(moja_ml_notification_event_delivery_count[5m])))" \
+           in callback_failures
+    assert ">= 10" in callback_failures
+    assert prom.samples("10m", "prepare") == \
+           'sum(increase(moja_ml_tx_transfer_prepare_count{success="true"}[10m]))'
+
+
 def test_config_validation(tmp_path):
     with pytest.raises(ConfigError):
         make_cfg(tmp_path, team="Bad Team!")
@@ -179,7 +313,24 @@ def test_ready_import_dashboard_is_current(tmp_path):
     assert ready == rendered
 
 
+def test_sandbox_render_writes_utf8_dashboard(tmp_path):
+    cfg = Config.load(profile="sandbox", root=ROOT)
+    paths = Renderer(cfg).write_all(str(tmp_path))
+    dashboard_path = next(path for path in paths if path.endswith("dashboard.json"))
+    with open(dashboard_path, encoding="utf-8") as f:
+        dashboard = json.load(f)
+    assert dashboard["title"] == "SwitchPulse — Hub operations (team2)"
+    assert not any(name.endswith("contact-point.json") for name in paths)
+
+
 def test_profiles_overlay():
     cfg = Config.load(profile="local", root=ROOT)
     assert cfg.team == "switchpulse-local" and cfg["grafana"]["mysql_uid"] == "hub-mysql"
     assert cfg["latency"]["factor"] == 2.0         # untouched keys come from the base file
+    sandbox = Config.load(profile="sandbox", root=ROOT)
+    assert sandbox.team == "team2"
+    assert sandbox.folder_uid == "dg69bzj32mnswb"
+    assert sandbox["grafana"]["prometheus_uid"] == "3bf3714b-080d-41f7-9420-a94167b41236"
+    assert "mysql_uid" not in sandbox["grafana"] and not sandbox["ledger_db"]["enabled"]
+    assert sandbox["grafana"]["contact_point"]["mode"] == "default-policy"
+    assert sandbox.datasource_uids_set()

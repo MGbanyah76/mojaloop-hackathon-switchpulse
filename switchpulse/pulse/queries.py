@@ -363,23 +363,38 @@ LIMIT {int(limit)}"""
 
 class Prom:
     """PromQL builders. Mojaloop histograms are in seconds (prom-client timers;
-    tx_transfer observes ms / 1000). Default buckets: 0.01 0.05 0.1 0.5 1 2 5 s."""
+    transfer legs observe seconds). Default buckets: 0.01 0.05 0.1 0.5 1 2 5 s."""
 
-    def __init__(self, metrics):
+    def __init__(self, metrics, service_impact=None):
         self.m = metrics
+        self.impact = service_impact or {"enabled": False, "components": [], "istio": {"enabled": False}}
 
-    def quantile(self, q, window, success_only=True):
-        sel = '{success="true"}' if success_only else ""
-        return (f"histogram_quantile({q}, sum by (le)"
-                f"(rate({self.m['transfer_e2e']}_bucket{sel}[{window}])))")
+    def legs(self):
+        return {item["name"]: item["metric"] for item in self.m["latency_legs"]}
 
-    def quantile_over(self, q, window):
-        """Quantile of all samples in the whole window (for the baseline)."""
-        return (f"histogram_quantile({q}, sum by (le)"
-                f"(increase({self.m['transfer_e2e']}_bucket{{success=\"true\"}}[{window}])))")
+    @staticmethod
+    def with_leg(expr, leg):
+        return f'label_replace(({expr}), "leg", "{leg}", "", "")'
 
-    def samples(self, window):
-        return f'sum(increase({self.m["transfer_e2e"]}_count{{success="true"}}[{window}]))'
+    def leg_quantile(self, leg, q, window):
+        metric = self.legs()[leg]
+        expr = (f"histogram_quantile({q}, sum by (le)"
+                f'(rate({metric}_bucket{{success="true"}}[{window}])))')
+        return self.with_leg(expr, leg)
+
+    def leg_quantile_over(self, leg, q, window):
+        """Quantile of all successful samples in the window, for a leg baseline."""
+        metric = self.legs()[leg]
+        expr = (f"histogram_quantile({q}, sum by (le)"
+                f'(increase({metric}_bucket{{success="true"}}[{window}])))')
+        return self.with_leg(expr, leg)
+
+    def quantiles_by_leg(self, q, window):
+        return "\nor ".join(self.leg_quantile(leg, q, window) for leg in self.legs())
+
+    def samples(self, window, leg="prepare"):
+        metric = self.legs()[leg]
+        return f'sum(increase({metric}_count{{success="true"}}[{window}]))'
 
     def requests_rate(self, window="1m"):
         return f"sum(rate({self.m['transfer_requests']}_count[{window}]))"
@@ -387,12 +402,16 @@ class Prom:
     @staticmethod
     def _avg(metric, window, by=""):
         b = f" by ({by})" if by else ""
-        return f"(sum{b}(rate({metric}_sum[{window}])) / sum{b}(rate({metric}_count[{window}])))"
+        numerator = f"sum{b}(rate({metric}_sum[{window}]))"
+        denominator = f"sum{b}(rate({metric}_count[{window}]))"
+        return f"({numerator} / ({denominator} > 0))"
 
     @staticmethod
     def _avg_over(metric, window, by=""):
         b = f" by ({by})" if by else ""
-        return f"(sum{b}(increase({metric}_sum[{window}])) / sum{b}(increase({metric}_count[{window}])))"
+        numerator = f"sum{b}(increase({metric}_sum[{window}]))"
+        denominator = f"sum{b}(increase({metric}_count[{window}]))"
+        return f"({numerator} / ({denominator} > 0))"
 
     def phase_avg(self, phase, window):
         return self._avg(self.m["phases"][phase], window)
@@ -404,7 +423,7 @@ class Prom:
         """All phases in one vector, labelled phase="<name>"."""
         return "\nor ".join(
             f'label_replace({self.phase_avg(p, window)}, "phase", "{p}", "", "")'
-            for p in self.m["phases"])
+            for p in self.m.get("phases", {}))
 
     def phase_slowdown(self, window, baselines, min_seconds):
         """Ratio of each phase's current average to its baseline, only where the
@@ -420,17 +439,34 @@ class Prom:
     def phase_errors_labelled(self, window="1m"):
         return "\nor ".join(
             f'label_replace(sum(rate({m}_count{{success="false"}}[{window}])), "phase", "{p}", "", "")'
-            for p, m in self.m["phases"].items())
+            for p, m in self.m.get("phases", {}).items())
 
-    def callback_avg_by_dest(self, window):
-        return self._avg(self.m["callback_delivery"], window, "dest")
+    def callback_avg_by_dest(self, window, min_attempts=None):
+        avg = self._avg(self.m["callback_delivery"], window, "dest")
+        if min_attempts is None:
+            return avg
+        total = f"sum by (dest)(increase({self.m['callback_delivery']}_count[{window}]))"
+        return f"({avg}) and on (dest) ({total} >= {int(min_attempts)})"
 
     def callback_failure_pct(self, window, min_attempts):
         total = f"sum by (dest)(increase({self.m['callback_delivery']}_count[{window}]))"
         failed = (f"sum by (dest)(increase({self.m['callback_delivery']}_count"
                   f'{{success="false"}}[{window}]))')
-        return (f"(100 * {failed} / {total}) "
-                f"and on (dest) ({total} >= {int(min_attempts)})")
+        pct = f"((100 * {failed} / ({total} > 0)) or on (dest) (0 * {total}))"
+        return f"{pct} and on (dest) ({total} >= {int(min_attempts)})"
+
+    def callback_status(self, window, failure_threshold):
+        total = f"sum by (dest)(increase({self.m['callback_delivery']}_count[{window}]))"
+        failed = (f"sum by (dest)(increase({self.m['callback_delivery']}_count"
+                  f'{{success="false"}}[{window}]))')
+        pct = f"((100 * {failed} / ({total} > 0)) or on (dest) (0 * {total}))"
+        responding = f"({total} > 0) and on (dest) ({pct} < {float(failure_threshold)})"
+        not_responding = f"({total} > 0) and on (dest) ({pct} >= {float(failure_threshold)})"
+        return "\nor ".join((
+            f'label_replace({responding}, "status", "Responding", "", "")',
+            f'label_replace({not_responding}, "status", "Not responding", "", "")',
+            f'label_replace(({total} == 0), "status", "NO TRAFFIC", "", "")',
+        ))
 
     def participant_metrics(self):
         return [
@@ -452,14 +488,351 @@ class Prom:
     def participant_watch_blind():
         return "(hub_admin_api_up == 0) or absent(hub_admin_api_up)"
 
-    def callback_avg_over(self, window, by_dest=False):
-        return self._avg_over(self.m["callback_delivery"], window, "dest" if by_dest else "")
+    def callback_avg_over(self, window, by_dest=False, min_attempts=None):
+        avg = self._avg_over(self.m["callback_delivery"], window, "dest" if by_dest else "")
+        if not by_dest or min_attempts is None:
+            return avg
+        total = f"sum by (dest)(increase({self.m['callback_delivery']}_count[{window}]))"
+        return f"({avg}) and on (dest) ({total} >= {int(min_attempts)})"
 
-    def callback_slowdown(self, window, base, min_seconds):
-        a = self.callback_avg_by_dest(window)
+    def callback_slowdown(self, window, base, min_seconds, min_attempts=None):
+        a = self.callback_avg_by_dest(window, min_attempts)
         return f"({a} / {base:.6f}) and ({a} > {min_seconds})"
 
+    # ---- Challenge 3: service impact --------------------------------------
+    @staticmethod
+    def _promql_quote(value):
+        return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+    @staticmethod
+    def _label(expr, name, value):
+        value = Prom._promql_quote(value)
+        return f'label_replace(({expr}), "{name}", "{value}", "", "")'
+
+    @staticmethod
+    def _label_from(expr, name, replacement, source, regex="(.*)"):
+        replacement = Prom._promql_quote(replacement)
+        source = Prom._promql_quote(source)
+        regex = Prom._promql_quote(regex)
+        return f'label_replace(({expr}), "{name}", "{replacement}", "{source}", "{regex}")'
+
+    @staticmethod
+    def _resource_label(component):
+        return "deployment" if component["kind"] == "deployment" else "statefulset"
+
+    def _resource_selector(self, metric, component):
+        label = self._resource_label(component)
+        ns = self._promql_quote(component["namespace"])
+        name = self._promql_quote(component["name"])
+        return f'{metric}{{namespace="{ns}", {label}="{name}"}}'
+
+    def _resource(self, metric, component):
+        label = self._resource_label(component)
+        return f"max by (namespace, {label}) ({self._resource_selector(metric, component)})"
+
+    def _health_labels(self, expr, component, flow):
+        expr = self._label(expr, "component", component["name"])
+        if flow:
+            expr = self._label(expr, "flow", flow)
+            component_flow = f'{component["name"]}|{flow}'
+        else:
+            component_flow = component["name"]
+        expr = self._label(expr, "component_flow", component_flow)
+        expr = self._label(expr, "namespace", component["namespace"])
+        return self._label(expr, "runbook", component["runbook"])
+
+    def _expected_components(self):
+        if not self.impact.get("enabled"):
+            return []
+        return [component for component in self.impact.get("components", [])
+                if component.get("expected", True)]
+
+    def _component_ratio(self, component):
+        kind_label = self._resource_label(component)
+        available_metric = ("kube_deployment_status_replicas_available" if kind_label == "deployment"
+                            else "kube_statefulset_status_replicas_ready")
+        spec_metric = "kube_deployment_spec_replicas" if kind_label == "deployment" else "kube_statefulset_replicas"
+        available = self._resource(available_metric, component)
+        spec = self._resource(spec_metric, component)
+        return f"({available} / on(namespace, {kind_label}) ({spec} > 0))", available, spec
+
+    def _component_restart(self, component, flow, window):
+        ns = self._promql_quote(component["namespace"])
+        pod = self._promql_quote(component["name"])
+        raw = (f'sum(increase(kube_pod_container_status_restarts_total'
+               f'{{namespace="{ns}", pod=~"{pod}-.*"}}[{window}]))')
+        return self._health_labels(raw, component, flow)
+
+    def component_restarts(self, window=None, include_flows=True):
+        """Restart increases, labelled once for every configured component/flow."""
+        if not self.impact.get("enabled"):
+            return ""
+        window = window or self.impact["restart_window"]
+        return "\nor ".join(
+            self._component_restart(component, flow, window)
+            for component in self._expected_components()
+            for flow in (component["flows"] if include_flows else [None]))
+
+    def _raw_component_states(self, window):
+        namespaces = sorted({component["namespace"] for component in self._expected_components()})
+        namespace_re = "|".join(self._promql_quote(value) for value in namespaces)
+        pod_restarts = (f'increase(kube_pod_container_status_restarts_total'
+                        f'{{namespace=~"{namespace_re}"}}[{window}])')
+        rs_restarts = (
+            f'sum by (namespace, owner_name) ({pod_restarts} * on(namespace, pod) group_left(owner_name) '
+            f'kube_pod_owner{{namespace=~"{namespace_re}", owner_kind="ReplicaSet"}})')
+        rs_restarts = self._label_from(rs_restarts, "replicaset", "$1", "owner_name")
+        rs_owner = ('label_replace(kube_replicaset_owner{owner_kind="Deployment"}, '
+                    '"deployment", "$1", "owner_name", "(.*)")')
+        deployment_restarts = (
+            f'sum by (namespace, deployment) ({rs_restarts} * on(namespace, replicaset) '
+            f'group_left(deployment) {rs_owner})')
+        stateful_restarts = (
+            f'sum by (namespace, owner_name) ({pod_restarts} * on(namespace, pod) group_left(owner_name) '
+            f'kube_pod_owner{{namespace=~"{namespace_re}", owner_kind="StatefulSet"}})')
+        stateful_restarts = self._label_from(stateful_restarts, "statefulset", "$1", "owner_name")
+        stateful_restarts = f"sum by (namespace, statefulset) ({stateful_restarts})"
+
+        result = {}
+        for kind, available_metric, spec_metric, restarts in (
+                ("deployment", "kube_deployment_status_replicas_available",
+                 "kube_deployment_spec_replicas", deployment_restarts),
+                ("statefulset", "kube_statefulset_status_replicas_ready",
+                 "kube_statefulset_replicas", stateful_restarts)):
+            label = kind
+            available = f'max by (namespace, {label}) ({available_metric}{{namespace=~"{namespace_re}"}})'
+            spec = f'max by (namespace, {label}) ({spec_metric}{{namespace=~"{namespace_re}"}})'
+            ratio = f"({available} / on(namespace, {label}) ({spec} > 0))"
+            restart_match = f"({restarts} > 0)"
+            up = f"(({ratio} == 1) unless on(namespace, {label}) {restart_match})"
+            degraded = (f"(({ratio} > 0 and {ratio} < 1) unless on(namespace, {label}) "
+                        f"{restart_match})")
+            restarting = f"(({ratio} > 0) and on(namespace, {label}) {restart_match})"
+            down = f"({ratio} == 0)"
+            result[kind] = {
+                "UP": self._label(f"({up}) * 0 + 1", "status", "UP"),
+                "DEGRADED": self._label(f"({degraded}) * 0 + 2", "status", "DEGRADED"),
+                "RESTARTING": self._label(f"({restarting}) * 0 + 3", "status", "RESTARTING"),
+                "DOWN": self._label(f"({down}) * 0 + 4", "status", "DOWN"),
+            }
+        return result
+
+    def _mapped_component_states(self, raw_states, flow, only_status=None):
+        terms = []
+        components = self._expected_components()
+        groups = {}
+        for component in components:
+            if flow is not None and flow not in component["flows"]:
+                continue
+            groups.setdefault(component["kind"], []).append(component)
+        for kind, group in groups.items():
+            resource_label = self._resource_label(group[0])
+            names = "|".join(self._promql_quote(component["name"]) for component in group)
+            namespace = "|".join(sorted({component["namespace"] for component in group}))
+            selector_metric = ("kube_deployment_spec_replicas" if kind == "deployment"
+                               else "kube_statefulset_replicas")
+            selector = (f'{selector_metric}{{namespace=~"{namespace}", '
+                        f'{resource_label}=~"({names})"}}')
+            for status, expr in raw_states[kind].items():
+                if only_status is not None and status != only_status:
+                    continue
+                mapped = f"({expr}) and on(namespace, {resource_label}) {selector}"
+                mapped = self._label_from(mapped, "component", "$1", resource_label)
+                if flow:
+                    mapped = self._label(mapped, "flow", flow)
+                    mapped = self._label_from(mapped, "component_flow", f"$1|{flow}", "component")
+                else:
+                    mapped = self._label_from(mapped, "component_flow", "$1", "component")
+                mapped = self._label_from(mapped, "runbook", "$1", "component")
+                terms.append(mapped)
+        for component in components:
+            if (flow is not None and flow not in component["flows"]) or only_status not in (None, "NO DATA"):
+                continue
+            label = self._resource_label(component)
+            available_metric = ("kube_deployment_status_replicas_available" if label == "deployment"
+                                else "kube_statefulset_status_replicas_ready")
+            spec_metric = "kube_deployment_spec_replicas" if label == "deployment" else "kube_statefulset_replicas"
+            spec = self._resource(spec_metric, component)
+            missing_spec = f"absent({self._resource_selector(spec_metric, component)}) * 0 + 5"
+            missing_available = (
+                f'absent({self._resource_selector(available_metric, component)}) '
+                f'and on(namespace, {label}) ({spec} > 0)')
+            for missing in (missing_spec, f"({missing_available}) * 0 + 5"):
+                labelled = self._health_labels(missing, component, flow)
+                terms.append(self._label(labelled, "status", "NO DATA"))
+        return terms
+
+    def component_state(self, window=None, only_status=None, flow=None, include_flows=True):
+        """Replica/restart state. Numeric value ranks UP < DEGRADED < RESTARTING < DOWN < NO DATA."""
+        if not self.impact.get("enabled"):
+            return ""
+        window = window or self.impact["restart_window"]
+        raw_states = self._raw_component_states(window)
+        if flow:
+            flows = [flow]
+        elif include_flows:
+            flows = ("discovery", "agreement", "transfer", "settlement")
+        else:
+            flows = [None]
+        terms = [term for name in flows for term in self._mapped_component_states(raw_states, name, only_status)]
+        if not terms:
+            return ""
+        if only_status is not None:
+            return "\nor ".join(terms)
+        return f"topk by (component_flow) (1, {' or '.join(terms)})"
+
+    def component_availability(self, include_flows=True):
+        if not self.impact.get("enabled"):
+            return ""
+        terms = []
+        flows = ("discovery", "agreement", "transfer", "settlement") if include_flows else (None,)
+        for flow in flows:
+            for kind in ("deployment", "statefulset"):
+                components = [item for item in self._expected_components()
+                              if item["kind"] == kind and (flow is None or flow in item["flows"])]
+                if not components:
+                    continue
+                label = self._resource_label(components[0])
+                names = "|".join(self._promql_quote(item["name"]) for item in components)
+                namespaces = "|".join(sorted({item["namespace"] for item in components}))
+                available_metric = ("kube_deployment_status_replicas_available" if kind == "deployment"
+                                    else "kube_statefulset_status_replicas_ready")
+                spec_metric = "kube_deployment_spec_replicas" if kind == "deployment" else "kube_statefulset_replicas"
+                available = (f'max by (namespace, {label}) ({available_metric}'
+                             f'{{namespace=~"{namespaces}", {label}=~"({names})"}})')
+                spec = (f'max by (namespace, {label}) ({spec_metric}'
+                        f'{{namespace=~"{namespaces}", {label}=~"({names})"}})')
+                expr = f"({available} and on(namespace, {label}) ({spec} > 0))"
+                expr = self._label_from(expr, "component", "$1", label)
+                if flow:
+                    expr = self._label(expr, "flow", flow)
+                    expr = self._label_from(expr, "component_flow", f"$1|{flow}", "component")
+                else:
+                    expr = self._label_from(expr, "component_flow", "$1", "component")
+                expr = self._label_from(expr, "runbook", "$1", "component")
+                terms.append(expr)
+        return "\nor ".join(terms)
+
+    def component_spec(self, include_flows=True):
+        if not self.impact.get("enabled"):
+            return ""
+        terms = []
+        flows = ("discovery", "agreement", "transfer", "settlement") if include_flows else (None,)
+        for flow in flows:
+            for kind in ("deployment", "statefulset"):
+                components = [item for item in self._expected_components()
+                              if item["kind"] == kind and (flow is None or flow in item["flows"])]
+                if not components:
+                    continue
+                label = self._resource_label(components[0])
+                names = "|".join(self._promql_quote(item["name"]) for item in components)
+                namespaces = "|".join(sorted({item["namespace"] for item in components}))
+                spec_metric = "kube_deployment_spec_replicas" if kind == "deployment" else "kube_statefulset_replicas"
+                spec = (f'max by (namespace, {label}) ({spec_metric}'
+                        f'{{namespace=~"{namespaces}", {label}=~"({names})"}})')
+                expr = f"({spec} and on(namespace, {label}) ({spec} > 0))"
+                expr = self._label_from(expr, "component", "$1", label)
+                if flow:
+                    expr = self._label(expr, "flow", flow)
+                    expr = self._label_from(expr, "component_flow", f"$1|{flow}", "component")
+                else:
+                    expr = self._label_from(expr, "component_flow", "$1", "component")
+                expr = self._label_from(expr, "runbook", "$1", "component")
+                terms.append(expr)
+        return "\nor ".join(terms)
+
+    def component_flow_map(self):
+        terms = []
+        for component in self._expected_components():
+            expr = self._health_labels("vector(1)", component, None)
+            expr = self._label(expr, "flows", ", ".join(component["flows"]))
+            expr = self._label(expr, "mapping_status", component["mapping_status"])
+            expr = self._label(expr, "severity", component["severity"])
+            terms.append(expr)
+        return "\nor ".join(terms)
+
+    def flow_status(self, flow, window=None):
+        state = self.component_state(window, flow=flow)
+        if not state:
+            return ""
+        return f"max by (flow) ({state})"
+
+    def istio_p95(self, workload, quantile, window, over=False):
+        op = "increase" if over else "rate"
+        ns = self._promql_quote(self.impact["istio"].get("namespace", "mojaloop"))
+        name = self._promql_quote(workload)
+        buckets = (f' sum by (destination_workload, le) ({op}'
+                   f'(istio_request_duration_milliseconds_bucket{{destination_workload_namespace="{ns}", '
+                   f'destination_workload="{name}"}}[{window}]))')
+        return f"(histogram_quantile({float(quantile)}, {buckets}) / 1000)"
+
+    def istio_5xx_pct(self, window="5m", workload=None):
+        ns = self._promql_quote(self.impact["istio"].get("namespace", "mojaloop"))
+        service_filter = ""
+        if workload:
+            service_filter = f', destination_workload="{self._promql_quote(workload)}"'
+        all_requests = (f'sum by (destination_workload) (rate(istio_requests_total'
+                        f'{{destination_workload_namespace="{ns}"{service_filter}}}[{window}]))')
+        failures = (f'sum by (destination_workload) (rate(istio_requests_total'
+                    f'{{destination_workload_namespace="{ns}", response_code=~"5.."{service_filter}}}[{window}]))')
+        return (f"((100 * {failures} / ({all_requests} > 0)) "
+                f'or on(destination_workload) ((0 * {all_requests}) and ({all_requests} > 0)))')
+
+    def callback_slowdown_by_dest(self, window, baselines, factor, min_seconds, min_attempts):
+        terms = []
+        for dest, base in baselines.items():
+            avg = self.callback_avg_by_dest(window, min_attempts)
+            filtered = f'({avg} and on(dest) (label_replace(vector(1), "dest", "{self._promql_quote(dest)}", "", "")))'
+            ratio = f"(({filtered} / {float(base):.6f}) and ({filtered} > {float(min_seconds)}) "
+            ratio += f"and (({filtered} / {float(base):.6f}) > {float(factor)}))"
+            component = self.impact.get("latency_sources", {}).get("callback_component")
+            terms.append(self._latency_candidate(ratio, dest, "DFSP callback", component))
+        return "\nor ".join(terms)
+
+    def _latency_candidate(self, ratio, source, source_type, component):
+        if not component:
+            return ""
+        candidate = self._label(ratio, "source", source)
+        candidate = self._label(candidate, "source_type", source_type)
+        candidate = self._label(candidate, "component", component)
+        state = f"topk by (component) (1, {self.component_state()})"
+        return (f"({candidate} + on(component) group_left(status) "
+                f"(0 * {state}))")
+
+    def probable_sources(self, window, phase_baselines, callback_baselines, service_baselines,
+                         factor, min_seconds, min_attempts, quantile=0.95):
+        if not self.impact.get("enabled"):
+            return ""
+        terms = []
+        phase_components = self.impact.get("latency_sources", {}).get("phases", {})
+        for phase, base in phase_baselines.items():
+            if phase not in self.m.get("phases", {}) or phase not in phase_components or not base:
+                continue
+            avg = self.phase_avg(phase, window)
+            ratio = (f"(({avg} / {float(base):.6f}) and ({avg} > {float(min_seconds)}) "
+                     f"and (({avg} / {float(base):.6f}) > {float(factor)}))")
+            terms.append(self._latency_candidate(ratio, phase, "phase", phase_components[phase]))
+
+        for term in self.callback_slowdown_by_dest(
+                window, callback_baselines, factor, min_seconds, min_attempts).split("\nor "):
+            if term:
+                terms.append(term)
+
+        istio = self.impact.get("istio", {})
+        if istio.get("enabled"):
+            for item in istio.get("workloads", []):
+                name = item["name"]
+                base = service_baselines.get(name)
+                if not base:
+                    continue
+                p95 = self.istio_p95(name, quantile, window)
+                ratio = (f"(({p95} / {float(base):.6f}) and ({p95} > {float(min_seconds)}) "
+                         f"and (({p95} / {float(base):.6f}) > {float(factor)}))")
+                terms.append(self._latency_candidate(ratio, name, "service", item["component"]))
+        return f"topk(10, {' or '.join(terms)})" if terms else ""
+
     def all_metric_names(self):
-        names = {self.m["transfer_e2e"], self.m["callback_delivery"], self.m["transfer_requests"]}
-        names |= set(self.m["phases"].values())
+        names = {self.m["callback_delivery"], self.m["transfer_requests"]}
+        names.update(self.legs().values())
+        names.update(self.m.get("phases", {}).values())
         return sorted(names)
