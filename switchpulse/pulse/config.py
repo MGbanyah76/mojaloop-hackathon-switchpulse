@@ -285,6 +285,8 @@ class Config:
         loki = impact.get("loki", {})
         if not isinstance(loki.get("enabled"), bool):
             raise ConfigError("service_impact.loki.enabled must be true or false")
+        if loki["enabled"] and not self.d["grafana"].get("loki_uid"):
+            raise ConfigError("grafana.loki_uid is required when service_impact.loki.enabled is true")
 
     def datasource_uids_set(self):
         g = self.d["grafana"]

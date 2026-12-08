@@ -31,6 +31,7 @@ class Renderer:
         g = cfg["grafana"]
         self.PROM = {"type": "prometheus", "uid": g["prometheus_uid"]}
         self.SQL = {"type": "mysql", "uid": g.get("mysql_uid", "")}
+        self.LOKI = {"type": "loki", "uid": g.get("loki_uid", "")}
         self._id = 0
         self.panel_ids = {}
 
@@ -46,9 +47,17 @@ class Renderer:
             t["format"] = fmt
         return t
 
-    def _sql_t(self, q, ref="A", fmt="table"):
-        return {"datasource": self.SQL, "refId": ref, "rawSql": q, "format": fmt,
-                "rawQuery": True, "editorMode": "code"}
+    def _loki_t(self, expr, ref="A", legend="__auto"):
+        return {"datasource": self.LOKI, "refId": ref, "expr": expr,
+                "queryType": "range", "editorMode": "code", "legendFormat": legend,
+                "direction": "backward"}
+
+    def _notice_panel(self, title, gp, message):
+        pid = self._nid()
+        self.panel_ids[title] = pid
+        return {"type": "text", "id": pid, "title": title, "description": message,
+                "gridPos": dict(zip("xywh", gp)),
+                "options": {"mode": "markdown", "content": f"**Telemetry unavailable:** {message}"}}
 
     @staticmethod
     def _th(*steps, base="green"):
@@ -78,21 +87,6 @@ class Renderer:
     def _row(self, title, y):
         return {"type": "row", "id": self._nid(), "title": title, "collapsed": False,
                 "gridPos": {"x": 0, "y": y, "w": 24, "h": 1}, "panels": []}
-
-    def _ledger_placeholder_row(self, y):
-        panel = {
-            "type": "text", "id": self._nid(), "title": "Central-ledger panels and alerts",
-            "description": "Ledger-backed monitoring is disabled because the sandbox has no MySQL data source.",
-            "gridPos": {"x": 0, "y": y + 1, "w": 24, "h": 5},
-            "options": {"mode": "markdown", "content":
-                        "This row will show transaction failure rates and counts, payer/payee corridors, "
-                        "error codes, failed-transfer details, last ledger activity, ledger transfer duration, "
-                        "participant liquidity and limits, stuck reserved transfers, and affected participant "
-                        "transfers when a read-only central_ledger MySQL data source is available."}}
-        return {"type": "row", "id": self._nid(),
-                "title": "Needs central-ledger database (requested from facilitators)",
-                "collapsed": True, "gridPos": {"x": 0, "y": y, "w": 24, "h": 1},
-                "panels": [panel]}
 
     @staticmethod
     def _dashed(name, color):
@@ -264,14 +258,13 @@ class Renderer:
 
     # ============================================================== dashboard
     def dashboard(self):
-        c, sql, prom = self.c, self.sql, self.prom
+        c, prom = self.c, self.prom
         fr, lat = c["failure_rate"], c["latency"]
         pw = c["participant_watch"]
         W, LW = int(fr["window_minutes"]), int(lat["window_minutes"])
-        ledger_enabled = c["ledger_db"]["enabled"]
-        t_fail, b_fail = c.failure_threshold(), c.baseline_value("failure_pct")
+        loki_enabled = c["service_impact"]["loki"]["enabled"]
+        t_fail = c.failure_threshold()
         q = lat["quantile"]
-        TF = "$__timeFilter(tsc.createdDate)"
         P = []
         y = 0
 
@@ -282,17 +275,14 @@ class Renderer:
                   "options": {"mode": "markdown", "content": self._header_md(t_fail)}})
         y += 3
         status_panels = []
-        if ledger_enabled:
-            sql_panels = [
-                ("Failure rate", sql.failure_pct_only(TF), "percent", self._th(("red", round(t_fail, 2))),
-                 f"Failed / finished transfers in the last {W} minutes (central ledger). Red above {t_fail:.1f}%."),
-                ("Completed transfers", self._count_sql("ok"), "short", self._th(base="blue"),
-                 "Transfers committed in the window (central ledger)."),
-                ("Failed transfers", self._count_sql("fail"), "short", self._th(("red", 1)),
-                 "Transfers that ended in a failure state (central ledger)."),
-            ]
-            status_panels.extend((title, [self._sql_t(query)], desc, self.SQL, unit, threshold)
-                                 for title, query, unit, threshold, desc in sql_panels)
+        status_panels.extend([
+            ("Failure rate", [], "No Prometheus terminal-outcome counter or complete structured outcome logs are exposed; a rate would be fabricated.",
+             None, None, None),
+            ("Completed transfers", [], "No Prometheus completed-transfer counter or complete structured terminal-state logs are exposed.",
+             None, None, None),
+            ("Failed transfers", [], "No Prometheus failed-transfer counter or complete structured terminal-state logs are exposed.",
+             None, None, None),
+        ])
         for leg in prom.legs():
             threshold = c.latency_threshold(leg)
             status_panels.append((f"p{int(q * 100)} transfer time — {leg} leg",
@@ -308,25 +298,22 @@ class Renderer:
         width = 24 // len(status_panels)
         for i, (title, targets, desc, ds, unit, th) in enumerate(status_panels):
             w = 24 - x if i == len(status_panels) - 1 else width
-            P.append(self._panel("stat", title, (x, y, w, 4), targets, desc, ds, unit, th,
-                                 options=self._stat_opts(), timeFrom=f"{W}m", hideTimeOverride=False))
+            if targets:
+                P.append(self._panel("stat", title, (x, y, w, 4), targets, desc, ds, unit, th,
+                                     options=self._stat_opts(), timeFrom=f"{W}m", hideTimeOverride=False))
+            else:
+                P.append(self._notice_panel(title, (x, y, w, 4), desc))
             x += w
         y += 4
-        if ledger_enabled:
-            P.append(self._panel("stat", BLIND_PANEL, (0, y, 8, 3), [self._sql_t(sql.last_activity())],
-                                 "Time of the most recent transfer state change in the central ledger.",
-                                 self.SQL, "dateTimeFromNow", self._th(base="text"),
-                                 options={**self._stat_opts(), "colorMode": "none"}))
-            volume_pos = (8, y, 16, 3)
-        else:
-            volume_pos = (0, y, 24, 3)
+        P.append(self._notice_panel(
+            BLIND_PANEL, (0, y, 8, 3),
+            "No complete transfer-terminal event is exposed to identify the last recorded transfer."))
+        volume_pos = (8, y, 16, 3)
         P.append(self._panel("timeseries", "Transfers processed (prepare leg)", volume_pos,
                              [self._prom_t(prom.requests_rate("1m"), "transfers / s")],
                              "Prepare-leg transfer volume from the verified Mojaloop counter.",
                              self.PROM, "reqps", custom=self.TS, options={**self.TS_OPTS, "legend": {"showLegend": False}}))
         y += 3
-        if not ledger_enabled:
-            P.append(self._ledger_placeholder_row(y)); y += 1
 
         # --------------------------------------------------------- incidents
         P.append(self._row("Incidents", y)); y += 1
@@ -349,53 +336,62 @@ class Renderer:
 
         # ---------------------------------------------------------- event 1
         P.append(self._row("Event 1 — Transaction failure rate", y)); y += 1
-        if ledger_enabled:
-            bars = {**self.TS, "drawStyle": "bars", "fillOpacity": 80, "stacking": {"mode": "normal", "group": "A"}}
-            P.append(self._panel("timeseries", "Completed and failed transfers per minute", (0, y, 12, 8),
-                                 [self._sql_t(sql.outcomes_per_minute("$__timeGroupAlias(tsc.createdDate, '1m')"), fmt="time_series")],
-                                 "Transfers that finished each minute, by outcome (central ledger).",
-                                 self.SQL, "short", custom=bars, options=self.TS_OPTS,
-                                 overrides=[{"matcher": {"id": "byName", "options": "Failed"},
-                                             "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]},
-                                            {"matcher": {"id": "byName", "options": "Completed"},
-                                             "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]}]))
-            P.append(self._panel("timeseries", FAIL_PCT_PANEL, (12, y, 12, 8),
-                                 [self._sql_t(sql.failure_pct_per_minute("$__timeGroupAlias(tsc.createdDate, '1m')", b_fail, t_fail),
-                                              fmt="time_series")],
-                                 f"Failed / finished transfers per minute. The alert uses a {W}-minute window and needs at least "
-                                 f"{fr['min_completed_in_window']} finished transfers.",
-                                 self.SQL, "percent", custom={**self.TS, "spanNulls": True}, options=self.TS_OPTS,
-                                 overrides=[self._dashed("Baseline", "text"), self._dashed("Alert threshold", "red")],
-                                 extra_defaults={"min": 0}))
-            y += 8
-            P.append(self._panel("table", CORRIDOR_PANEL, (0, y, 12, 8),
-                                 [self._sql_t(sql.failure_by_corridor(TF))],
-                                 "Which payer → payee pairs are failing, in the selected time range.",
-                                 self.SQL, options={"showHeader": True, "cellHeight": "sm"},
-                                 overrides=[{"matcher": {"id": "byName", "options": "failure_pct"}, "properties": [
-                                     {"id": "displayName", "value": "Failure %"}, {"id": "unit", "value": "percent"},
-                                     {"id": "decimals", "value": 1},
-                                     {"id": "thresholds", "value": self._th(("red", round(t_fail, 2)))},
-                                     {"id": "custom.cellOptions", "value": {"type": "color-background"}}]}]))
-            P.append(self._panel("table", "Failures by error code", (12, y, 12, 8),
-                                 [self._sql_t(sql.failures_by_error(TF))],
-                                 "Mojaloop error codes behind the failures. Code 0 = no error record.",
-                                 self.SQL, options={"showHeader": True, "cellHeight": "sm"}))
-            y += 8
+        missing_outcome = ("No terminal transaction outcome series or complete structured state-change logs are exposed. "
+                           "Instrument each transfer's final outcome once, including timestamp and outcome, before "
+                           "calculating transaction counts or rates.")
+        P.append(self._notice_panel("Completed and failed transfers per minute", (0, y, 12, 8), missing_outcome))
+        P.append(self._notice_panel(FAIL_PCT_PANEL, (12, y, 12, 8), missing_outcome))
+        y += 8
+        P.append(self._notice_panel(
+            CORRIDOR_PANEL, (0, y, 12, 8),
+            "Terminal outcome telemetry has no payer/payee or corridor dimensions. Instrument final outcome with both participant IDs; do not infer them from service logs."))
+        if loki_enabled:
+            code_query = ('{namespace="mojaloop", service_name="centralledger-handler-transfer-prepare"} '
+                          '|~ "errorCode=[0-9]+" | regexp "errorCode=(?P<errorCode>[0-9]+)"')
+            P.append(self._panel(
+                "logs", "Failures by error code (observed logs)", (12, y, 12, 8),
+                [self._loki_t(code_query)],
+                "Observed transfer-prepare log lines carrying an errorCode field. This is diagnostic evidence, not a complete count of business failures; current retained observations include code 3100.",
+                self.LOKI, options={"showTime": True, "showLabels": True, "showCommonLabels": False,
+                                    "wrapLogMessage": True, "prettifyLogMessage": False,
+                                    "enableLogDetails": True, "sortOrder": "Descending"}))
+        else:
+            P.append(self._notice_panel(
+                "Failures by error code", (12, y, 12, 8),
+                "The Loki errorCode query is not enabled."))
+        y += 8
         phases = c["metrics"].get("phases", {})
-        if phases:
-            P.append(self._panel("timeseries", "Hub processing errors by phase", (0, y, 24, 6),
-                                 [self._prom_t(prom.phase_errors_labelled("1m"), "{{phase}}")],
-                                 "Errors inside configured hub services (Prometheus, success=\"false\"). "
-                                 "Business rejections such as 4001 are not included.",
-                                 self.PROM, "short", custom=self.TS, options=self.TS_OPTS))
+        if loki_enabled:
+            errors_query = ('sum by (service_name) (count_over_time('
+                            '{namespace="mojaloop", service_name=~"centralledger-handler-transfer-prepare|centralledger-handler-transfer-fulfil"} '
+                            '|~ "(?i)(error|fail|reject)" [1m]))')
+            P.append(self._panel(
+                "timeseries", "Observed service error logs (Loki; not transaction outcomes)", (0, y, 24, 6),
+                [self._loki_t(errors_query, legend="{{service_name}}")],
+                "Count of matching error/fail/reject log lines in the observed transfer-prepare and transfer-fulfil streams. This is a service diagnostic signal, not a transaction failure rate.",
+                self.LOKI, "short", custom=self.TS, options=self.TS_OPTS))
             y += 6
-        if ledger_enabled:
-            P.append(self._panel("table", AFFECTED_PANEL, (0, y, 24, 9),
-                                 [self._sql_t(sql.affected_transfers(TF, "'^${participant:regex}$'"))],
-                                 "Every failed transfer in the time range, with payer, payee, amount and error.",
-                                 self.SQL, options={"showHeader": True, "cellHeight": "sm",
-                                                    "sortBy": [{"displayName": "time", "desc": True}]}))
+        elif phases:
+            P.append(self._notice_panel(
+                "Hub processing errors by phase", (0, y, 24, 6),
+                "Loki service error queries are disabled; the configured Prometheus success=false series had no retained live samples."))
+            y += 6
+        if loki_enabled:
+            affected_query = ('{namespace="mojaloop", service_name=~"centralledger-handler-transfer-prepare|centralledger-handler-transfer-fulfil"} '
+                              '|~ "(?i)(errorCode=[0-9]+|Connection Error)" '
+                              '| regexp "transferId=(?P<transferId>[^ ]+)"')
+            P.append(self._panel(
+                "logs", "Affected transactions (failed; observed logs only)", (0, y, 24, 9),
+                [self._loki_t(affected_query)],
+                "Observed transfer-prepare/fulfil error log lines. transferId is extracted only where emitted; this is not a complete failed-transfer list and contains no verified payer, payee, amount, or final-state fields.",
+                self.LOKI, options={"showTime": True, "showLabels": True, "showCommonLabels": False,
+                                    "wrapLogMessage": True, "prettifyLogMessage": False,
+                                    "enableLogDetails": True, "sortOrder": "Descending"}))
+            y += 9
+        else:
+            P.append(self._notice_panel(
+                AFFECTED_PANEL, (0, y, 24, 9),
+                "No complete transfer-level error log stream is configured. Instrument structured transferId, final outcome, payer, payee, amount, and timestamp fields."))
             y += 9
 
         # ---------------------------------------------------------- event 2
@@ -455,63 +451,21 @@ class Renderer:
                              "Average time each DFSP takes to accept a callback from the hub (label dest). Identifies a slow participant.",
                              self.PROM, "s", custom=self.TS, options=self.TS_OPTS, overrides=dov))
         y += 8
-        if ledger_enabled:
-            P.append(self._panel("table", "Transfer duration by corridor (ledger, 1-second resolution)", (0, y, 24, 7),
-                                 [self._sql_t(sql.durations_by_corridor(TF, lat["slow_transfer_seconds"]))],
-                                 f"Cross-check from the central ledger: time from RECEIVED_PREPARE to COMMITTED. The ledger stores whole seconds, "
-                                 f"so use it for multi-second delays only. 'slow_transfers' = transfers of {lat['slow_transfer_seconds']} s or more.",
-                                 self.SQL, options={"showHeader": True, "cellHeight": "sm"},
-                                 overrides=[{"matcher": {"id": "byName", "options": "avg_seconds"},
-                                             "properties": [{"id": "unit", "value": "s"}, {"id": "decimals", "value": 1}]},
-                                            {"matcher": {"id": "byName", "options": "max_seconds"},
-                                             "properties": [{"id": "unit", "value": "s"}]}]))
-            y += 7
+        P.append(self._notice_panel(
+            "Transfer duration by corridor", (0, y, 24, 7),
+            "The available histograms measure prepare and fulfil legs separately and have no corridor labels. Add an end-to-end transfer-duration histogram with verified payer/payee dimensions to provide this view."))
+        y += 7
 
         # ------------------------------------------------ Challenge 2
         P.append(self._row("Challenge 2: Participant watch", y)); y += 1
-        if ledger_enabled:
-            if pw["source"] == "ledger_db":
-                liquidity_targets = [self._sql_t(sql.participant_liquidity(
-                    participants=pw["participants"], currencies=pw["currencies"]))]
-                liquidity_ds = self.SQL
-                liquidity_desc = ("Ledger position and reserved amount versus NDC and settlement liquidity cover. "
-                                  "NO DATA means a required account or limit is missing.")
-            else:
-                liquidity_targets = [self._prom_t(metric, legend, ref=chr(65 + i), instant=True)
-                                     for i, (legend, metric) in enumerate(prom.participant_metrics())]
-                liquidity_ds = self.PROM
-                liquidity_desc = ("Live central-ledger admin API metrics from hub-exporter. "
-                                  "NO DATA means the exporter or its Prometheus scrape is unavailable.")
-            P.append(self._panel("table", LIQUIDITY_PANEL, (0, y, 24, 9),
-                                 liquidity_targets, liquidity_desc,
-                                 liquidity_ds, options={"showHeader": True, "cellHeight": "sm"},
-                                 overrides=[{"matcher": {"id": "byName", "options": "utilisation_pct"},
-                                             "properties": [{"id": "unit", "value": "percent"},
-                                                            {"id": "thresholds", "value": self._th(
-                                                                ("orange", float(pw["warning_pct"])),
-                                                                ("red", float(pw["critical_pct"])))},
-                                                            {"id": "custom.cellOptions", "value": {"type": "color-background"}}]}]))
-            y += 9
-        if ledger_enabled and pw["source"] == "admin_api":
-            history = self._panel("timeseries", LIQUIDITY_HISTORY_PANEL, (0, y, 24, 8),
-                                  [self._prom_t("hub_participant_utilisation_pct", "{{participant}} / {{currency}}")],
-                                  "Participant utilisation from the admin API exporter. Warning and critical lines are absolute limits.",
-                                  self.PROM, "percent", custom={**self.TS, "thresholdsStyle": {"mode": "dashed"}},
-                                  options=self.TS_OPTS,
-                                  extra_defaults={"min": 0, "thresholds": self._th(
-                                      ("orange", float(pw["warning_pct"])),
-                                      ("red", float(pw["critical_pct"])))},
-                                  overrides=[self._dashed("Warning", "orange"), self._dashed("Critical", "red")])
-        elif ledger_enabled:
-            history = {"type": "text", "id": self._nid(), "title": LIQUIDITY_HISTORY_PANEL,
-                       "description": "Historical position snapshots are not available from the current-state ledger source.",
-                       "gridPos": {"x": 0, "y": y, "w": 24, "h": 8},
-                       "options": {"mode": "markdown",
-                                   "content": "**Utilisation history and time-to-limit forecast require `participant_watch.source: admin_api` and the exporter scrape target.**\n\nThe ledger source provides a current snapshot only; this view does not fabricate a trend."}}
-            self.panel_ids[LIQUIDITY_HISTORY_PANEL] = history["id"]
-        if ledger_enabled:
-            P.append(history)
-            y += 8
+        P.append(self._notice_panel(
+            LIQUIDITY_PANEL, (0, y, 24, 9),
+            "No participant position, reserved-balance, NDC, or settlement-balance series is currently scraped. Expose a verified participant-admin exporter metric family before rendering liquidity values."))
+        y += 9
+        P.append(self._notice_panel(
+            LIQUIDITY_HISTORY_PANEL, (0, y, 24, 8),
+            "No participant utilisation time series is exposed. Instrument periodic participant/currency position and limit snapshots; current callback metrics do not measure liquidity."))
+        y += 8
         failure_title = "Callback failure rate by DFSP"
         P.append(self._panel("timeseries", failure_title, (0, y, 12, 7),
                              [self._prom_t(prom.callback_failure_pct(
@@ -531,54 +485,32 @@ class Renderer:
                              "Responding means attempts exist and failures are below threshold. NO TRAFFIC means the destination has no attempts.",
                              self.PROM, options={"showHeader": True, "cellHeight": "sm"}))
         y += 7
-        if ledger_enabled:
-            P.append(self._panel("table", STUCK_PANEL, (0, y, 24, 6),
-                             [self._sql_t(sql.participant_stuck(Sql.window(pw["responsiveness"]["window_minutes"]),
-                                                                pw["responsiveness"]["stuck_reserved_seconds"]))],
-                             "Latest ledger state is RESERVED longer than the configured age.",
-                             self.SQL, options={"showHeader": True, "cellHeight": "sm"}))
-            y += 6
-            P.append(self._panel("table", PARTICIPANT_AFFECTED_PANEL, (0, y, 24, 8),
-                             [self._sql_t(sql.participant_affected_transfers(
-                                 TF, "^${participant:regex}$", 100))],
-                             "Stuck, expired and aborted transfers for the selected participant.",
-                             self.SQL, options={"showHeader": True, "cellHeight": "sm"}))
-            y += 8
+        P.append(self._notice_panel(
+            STUCK_PANEL, (0, y, 24, 6),
+            "No complete RESERVED-to-terminal state history is available in Prometheus or the observed logs. Instrument transfer state transitions with transferId and timestamps to calculate age and current state."))
+        y += 6
+        P.append(self._notice_panel(
+            PARTICIPANT_AFFECTED_PANEL, (0, y, 24, 8),
+            "The observed callback destination label does not identify payer/payee for each transfer. Instrument structured transferId, participant role/ID, final state, and timestamp in a complete transfer event stream."))
+        y += 8
 
         y = self._service_impact_row(P, y)
 
-        participants = []
-        if ledger_enabled:
-            participants = [{
-                "type": "query", "name": "participant", "label": "Participant", "datasource": self.SQL,
-                "query": Sql.participants(), "definition": Sql.participants(),
-                "multi": True, "includeAll": True, "allValue": ".*", "refresh": 1, "sort": 1,
-                "current": {"selected": True, "text": ["All"], "value": ["$__all"]}, "options": [], "hide": 0}]
         return {
             "uid": c.dashboard_uid,
             "title": f"SwitchPulse — Hub operations ({c.team})",
-            "description": "Mojaloop hub monitoring: per-leg latency, transaction failure rate when central_ledger is configured, participant responsiveness, and configured service-to-flow health.",
+            "description": "Mojaloop hub monitoring using Prometheus metrics and observed Loki logs. Transaction outcome and participant-position views remain explicit when telemetry is missing.",
             "tags": ["switchpulse", "mojaloop", "track-3", c.team],
             "timezone": "browser", "schemaVersion": 39, "version": 1, "editable": True,
             "graphTooltip": 1, "refresh": "10s", "liveNow": False,
             "time": {"from": "now-1h", "to": "now"},
             "timepicker": {"refresh_intervals": ["10s", "30s", "1m", "5m"]},
-            "templating": {"list": participants},
+            "templating": {"list": []},
             "annotations": {"list": [{"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"},
                                       "enable": True, "hide": True, "iconColor": "rgba(0, 211, 255, 1)",
                                       "name": "Annotations & Alerts", "type": "dashboard"}]},
             "links": [], "panels": P,
         }
-
-    def _count_sql(self, which):
-        states = self.sql.ok if which == "ok" else self.sql.fail
-        name = "completed" if which == "ok" else "failed"
-        ins = ", ".join(f"'{s}'" for s in states)
-        return f"""SELECT
-  COUNT(DISTINCT tsc.transferId) AS {name}
-FROM transferStateChange tsc
-WHERE $__timeFilter(tsc.createdDate)
-  AND tsc.transferStateId IN ({ins})"""
 
     def _header_md(self, t_fail):
         c = self.c
@@ -595,8 +527,7 @@ WHERE $__timeFilter(tsc.createdDate)
             base = ("**Baseline not captured yet.** Thresholds below are the configured minimums. "
                     "Run normal load, then `python switchpulse.py baseline`.")
         legs = ", ".join(f"{leg} p95 > **{c.latency_threshold(leg):.2f} s**" for leg in self.prom.legs())
-        failure_text = (f"failure rate > **{t_fail:.1f}%**" if c["ledger_db"]["enabled"]
-                        else "failure-rate monitoring requires central_ledger MySQL")
+        failure_text = "failure-rate monitoring requires terminal-outcome telemetry"
         return (f"{base} &nbsp; **Alert when** {failure_text} over {c['failure_rate']['window_minutes']} min"
                 f"{', or ' + legs if legs else ''} over {c['latency']['window_minutes']} min. "
                 f"&nbsp; NO DATA means the feed is missing — not that the hub is healthy.")

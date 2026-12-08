@@ -138,8 +138,8 @@ service_impact:
         component: mfi-account-oracle
       - name: moja-ml-testing-toolkit-frontend
         component: moja-ml-testing-toolkit-frontend
-  # Loki stream labels are known, but the per-service error query has not been
-  # re-verified in this implementation phase; do not use logs as a signal yet.
+  # Sandbox queries are restricted to stream labels and log fields observed in
+  # retained read-only checks; they are diagnostic, not complete outcome data.
   loki:
     enabled: false
   components:

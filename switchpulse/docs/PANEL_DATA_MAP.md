@@ -1,5 +1,11 @@
 # SwitchPulse sandbox panel data map
 
+> **Historical snapshot:** this map predates the Prometheus + Loki-only dashboard
+> revision and still documents the earlier SQL-backed panel design. The current
+> 45-panel implementation, actual Loki queries, and missing instrumentation are
+> audited in [DASHBOARD_NO_DATA_AUDIT.md](DASHBOARD_NO_DATA_AUDIT.md). No MySQL
+> datasource or SQL query is used by the current dashboard.
+
 This map describes the dashboard rendered by `config/sandbox.yaml`. Live facts are
 from the read-only Team 2 Grafana checks already completed. The Prometheus UID is
 `3bf3714b-080d-41f7-9420-a94167b41236`; the existing Grafana folder is

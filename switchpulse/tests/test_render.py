@@ -44,7 +44,11 @@ def check_queries(dash, rules):
     n = 0
     for p, t in all_targets(dash):
         if "expr" in t:
-            promql_parser.parse(t["expr"])
+            if (t.get("datasource") or {}).get("type") == "loki":
+                assert t.get("queryType") == "range"
+                assert t["expr"].startswith("{namespace=")
+            else:
+                promql_parser.parse(t["expr"])
         else:
             sql = t["rawSql"].replace("${participant:regex}", "x")
             sql = re.sub(r"\$__timeGroupAlias\(([^,]+),[^)]*\)", r"\1 AS time", sql)
@@ -151,16 +155,18 @@ def test_contact_point_never_contains_secrets(tmp_path):
     assert cp["settings"]["url"] == "${ALERT_WEBHOOK_URL}"
 
 
-def test_sandbox_omits_ledger_queries_and_uses_default_policy(tmp_path):
+def test_dashboard_uses_metrics_and_explicit_gaps_without_sql(tmp_path):
     cfg = make_cfg(tmp_path, ledger_db={"enabled": False})
     cfg.d["grafana"]["contact_point"]["mode"] = "default-policy"
     renderer = Renderer(cfg)
     dash, rules = renderer.dashboard(), renderer.rules()
     panels = dash["panels"]
-    ledger_row = next(p for p in panels if p.get("title", "").startswith("Needs central-ledger database"))
-    assert ledger_row["collapsed"] is True
-    assert "central_ledger" in ledger_row["panels"][0]["options"]["content"]
     assert not any("rawSql" in target for panel, target in all_targets(dash))
+    assert not any((panel.get("datasource") or {}).get("type") == "mysql" for panel in panels)
+    assert {"Failure rate", "Completed transfers", "Failed transfers",
+            "Failure rate by corridor (payer → payee)"} <= {panel.get("title") for panel in panels}
+    assert all(panel.get("type") == "text" for panel in panels
+               if panel.get("title") in {"Failure rate", "Completed transfers", "Failed transfers"})
     assert not any("rawSql" in rule["data"][0]["model"] for rule in rules)
     assert all("notification_settings" not in rule for rule in rules)
     assert {rule["labels"].get("leg") for rule in rules if rule["labels"]["event"] == "latency"} == {
@@ -304,13 +310,21 @@ def test_config_validation(tmp_path):
         Config(bad, ROOT)
 
 
-def test_ready_import_dashboard_is_current(tmp_path):
-    cfg = Config.load(profile="local", root=ROOT)
+def test_ready_import_dashboard_is_current_for_sandbox(tmp_path):
+    cfg = Config.load(profile="sandbox", root=ROOT)
     rendered = Renderer(cfg).dashboard()
     ready_path = os.path.join(ROOT, "grafana", "switchpulse-dashboard.json")
     with open(ready_path, encoding="utf-8") as f:
         ready = json.load(f)
     assert ready == rendered
+    panels = rendered["panels"]
+    assert len(panels) == 45
+    assert not any((p.get("datasource") or {}).get("type") == "mysql" for p in panels)
+    loki_panels = [p for p in panels if (p.get("datasource") or {}).get("type") == "loki"]
+    assert len(loki_panels) == 3
+    assert all(p["datasource"]["uid"] == "f3441de4-7e0b-4f52-86ed-72aea6d45577"
+               for p in loki_panels)
+    assert not any(t.get("rawSql") for p in panels for t in p.get("targets", []))
 
 
 def test_sandbox_render_writes_utf8_dashboard(tmp_path):
@@ -321,6 +335,14 @@ def test_sandbox_render_writes_utf8_dashboard(tmp_path):
         dashboard = json.load(f)
     assert dashboard["title"] == "SwitchPulse — Hub operations (team2)"
     assert not any(name.endswith("contact-point.json") for name in paths)
+
+
+def test_loki_requires_datasource_uid(tmp_path):
+    data = yaml.safe_load(open(os.path.join(ROOT, "config", "switchpulse.yaml")))
+    data["grafana"]["prometheus_uid"] = "prom1"
+    data["service_impact"]["loki"]["enabled"] = True
+    with pytest.raises(ConfigError, match="grafana.loki_uid"):
+        Config(data, ROOT)
 
 
 def test_profiles_overlay():

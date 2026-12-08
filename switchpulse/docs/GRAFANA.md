@@ -4,8 +4,8 @@
 
 | Data source | Required | Notes |
 |---|---|---|
-| Prometheus | yes | Sandbox UID `3bf3714b-080d-41f7-9420-a94167b41236`. Verified histogram metrics cover prepare, fulfil, account lookup and notification callbacks. |
-| MySQL `central_ledger` | optional | Not configured in the sandbox. When available, use a **read-only** account; SwitchPulse SQL is SELECT-only. Ledger panels/rules remain disabled until `ledger_db.enabled: true`. |
+| Prometheus | yes | Sandbox UID `3bf3714b-080d-41f7-9420-a94167b41236`. Provides observed Mojaloop latency/callback metrics, Kubernetes state, and Istio service metrics. |
+| Loki | yes | Sandbox UID `f3441de4-7e0b-4f52-86ed-72aea6d45577`, also recorded in `tools/verify_step0.py`. The dashboard uses only observed `namespace`/`service_name` labels and retained error log formats. |
 
 The sandbox profile targets the existing `hackathon-team2` folder (UID `dg69bzj32mnswb`). SwitchPulse never creates folders or edits data sources.
 
@@ -23,62 +23,47 @@ Authentication supports `GRAFANA_TOKEN` or `GRAFANA_USER` / `GRAFANA_PASSWORD`. 
 
 1. If deployment is refused, the CLI writes `build/dashboard-import.json` and `build/alert-rules.json`.
 2. Dashboards → New → Import → upload `build/dashboard-import.json` and select the existing `hackathon-team2` folder.
-3. Alerting → Alert rules → New alert rule, once per rule listed in the CLI output/JSON. Copy the query (`data[0].model.expr` or `.rawSql`), threshold (`data[2]`), pending period (`for`), labels, annotations and no-data behavior.
+3. Alerting → Alert rules → New alert rule, once per rule listed in the CLI output/JSON. Copy the PromQL query (`data[0].model.expr`), threshold (`data[2]`), pending period (`for`), labels, annotations and no-data behavior.
 4. Keep notification policies unchanged. Sandbox rules use the default policy.
 
 ## Panels
 
-**Status now**
-| Panel | Reads |
-|---|---|
-| Baseline header | when the baseline was measured, its values, the active thresholds |
-| Failure rate | failed / finished transfers, last 5 min; red above the threshold |
-| Completed transfers / Failed transfers | counts in the same window, same table, so they add up |
-| p95 transfer time — prepare/fulfil leg | successful histogram observations, independently baselined and alerted |
-| Latency samples (prepare leg) | sample count used by the monitoring-blind check |
-| Last transfer recorded by the hub | shown only when central-ledger SQL is enabled |
-| Transfers processed (prepare leg) | `rate(moja_ml_tx_transfer_prepare_count)`; prepare-leg volume, not generic requests |
-| Needs central-ledger database… | one collapsed placeholder row when SQL monitoring is disabled |
+The dashboard is Prometheus/Loki-only. It does not configure or query MySQL.
 
-**Incidents**: active SwitchPulse alerts for this team, and the history of firing and resolved alerts in the time range. Alert state changes are also drawn as markers on the linked panels.
+**Status now** includes prepare/fulfil p95, successful prepare samples, and
+prepare-leg request rate. Failure rate, completed/failed transaction totals, and
+last-transfer activity remain explicit telemetry-gap cards: the current metrics
+do not expose complete terminal transaction outcomes.
 
-**Event 1 — Transaction failure rate**
-| Panel | Use |
-|---|---|
-| Completed and failed transfers per minute | the shape of the incident |
-| Failure rate per minute vs baseline and threshold | dashed lines: baseline (grey), alert threshold (red) |
-| Failure rate by corridor | which payer → payee pair is failing |
-| Failures by error code | why (4001 liquidity, 5xxx payee errors, 3303 expired, …) |
-| Hub processing errors by phase | only the optional configured phases are shown |
-| Affected transactions | transfer IDs for the ticket; filter by participant |
+**Incidents** contains Grafana alert states and annotations; the alert rules must
+be provisioned before these panels populate.
 
-**Event 2 — Transaction latency**
-| Panel | Use |
-|---|---|
-| Transfer time by leg vs baseline and threshold | prepare and fulfil p50/p95, separate per-leg baselines and alert lines |
-| Slowdown by phase (× its own baseline) | rendered only for configured phases with a captured baseline |
-| Time spent per phase | rendered only for configured phases |
-| DFSP response time to hub callbacks | by `dest`; averages are gated by minimum attempts |
-| Transfer duration by corridor | optional ledger cross-check, whole seconds |
+**Event 1 — Transaction failure rate** retains the original section. Loki shows
+observed transfer error-code logs, transfer-service error-log counts, and
+transferId-bearing error lines where present. These are diagnostic samples, not
+complete business-failure counts or affected-transfer lists. Transaction outcome
+rates, payer/payee corridor failures, and complete affected transfers require
+the instrumentation listed in `DASHBOARD_NO_DATA_AUDIT.md`.
 
-## Challenge 2: Participant Watch panels
+**Event 2 — Transaction latency** uses observed Mojaloop prepare/fulfil
+histograms, configured phase `_sum`/`_count` metrics, and callback delivery
+timings by `dest`. The existing per-leg histograms do not provide end-to-end
+duration by corridor.
 
-The dashboard's **Challenge 2: Participant watch** row contains:
-
-- callback failure rate and callback timing by destination, with a minimum-attempt gate;
-- `Responding`, `Not responding` and `NO TRAFFIC` destination status;
-- central-ledger liquidity, stuck-transfer and affected-transfer views only when MySQL is enabled.
-
-The participant selector is reused by the affected-transfer panel and Challenge 2 alert links.
+**Challenge 2: Participant Watch** retains callback failure rate and responsiveness
+from the observed callback counter. Participant liquidity, utilisation history,
+stuck reserved transfers, and participant-filtered transfer details are shown as
+blocked with their missing telemetry identified; callback metrics are not used as
+substitutes.
 
 ## Challenge 3: service impact and diagnostics
 
-The generated row includes four flow-status stat tiles, a component health table, a
-configuration-derived service-to-flow matrix, phase/callback latency, verified Istio
-service p95 and 5xx panels, and a probable-source table once baselines are available.
-The component table joins state, available/desired replicas and 10-minute restart
-increases by the `component_flow` label. Loki error counts are intentionally not
-rendered until the service-specific query is re-verified.
+The generated row includes four flow-status stat tiles, a component health table,
+a configuration-derived service-to-flow matrix, phase/callback latency, verified
+Istio service p95 and 5xx panels, and a probable-source table once baselines are
+available. Component health uses observed Kubernetes replica/restart series.
+Loki service error counts are grouped by observed service labels and explicitly
+represent diagnostic log lines, not transaction outcomes.
 
 The component map is a proposal driven by `service_impact.components`. Names and
 metric families come from read-only sandbox checks; `mapping_status: assumed` flags
@@ -95,7 +80,10 @@ for read-only first checks. Do not scale or stop a shared service for testing.
 
 ## Reading the baseline
 
-The baseline measures each configured latency leg separately during a normal-load window (default 20 minutes; at least `min_latency_samples_per_leg` samples per leg). Failure baselines and participant ledger snapshots are recorded only when central-ledger SQL is enabled. Thresholds are set at:
+The baseline measures each configured latency leg separately during a normal-load
+window (default 20 minutes; at least `min_latency_samples_per_leg` samples per leg).
+Transaction outcome baselines are unavailable until terminal-outcome telemetry is
+instrumented. Thresholds are set at:
 
 - failure rate: max(minimum %, baseline % + margin)
 - latency: max(minimum seconds, that leg's baseline p95 × factor)

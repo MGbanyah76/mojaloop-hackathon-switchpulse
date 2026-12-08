@@ -160,3 +160,79 @@ After any change: `deploy` again.
 - [docs/GRAFANA.md](docs/GRAFANA.md): data sources, panels, alerts, manual import
 - [docs/TESTING.md](docs/TESTING.md): Test A and Test B procedures, expected and actual results
 - [docs/RUNBOOK.md](docs/RUNBOOK.md): first-response steps for every configured Challenge 3 component
+
+## SwitchPulse web dashboard
+
+The separate React dashboard complements the existing Grafana dashboard; it does not
+edit, replace, or deploy Grafana content. The read-only Python API queries the same
+Prometheus and Loki data sources through Grafana's existing data-source API:
+
+```mermaid
+flowchart LR
+  Browser[React + Vite dashboard] -->|same-origin /api| API[Python read-only API]
+  API -->|Grafana API, server-side token| Grafana[Shared Grafana]
+  Grafana --> Prom[(Prometheus)]
+  Grafana --> Loki[(Loki)]
+  Browser -->|opens in a new tab| Existing[Existing SwitchPulse Grafana dashboard]
+```
+
+### Run locally
+
+Requirements: Python 3.9+, Node.js 20+, and an authorized Grafana Viewer token with
+permission to query the existing Prometheus and Loki data sources. The web API binds
+to `127.0.0.1`; do not expose it on a public interface.
+
+1. From the `switchpulse` directory, install the existing Python requirements and
+   create the ignored local environment file:
+
+   ```powershell
+   pip install -r requirements.txt
+   Copy-Item .env.example .env
+   ```
+
+2. Set `GRAFANA_URL` and `GRAFANA_TOKEN` in `.env`. Keep the token server-side; it is
+   never returned by the API or included in frontend assets. Do not copy private
+   keys, Postman credentials, or transaction credentials into this file.
+
+3. In one terminal, start the read-only API:
+
+   ```powershell
+   python -m pulse.web --profile sandbox
+   ```
+
+4. In another terminal, start Vite:
+
+   ```powershell
+   Set-Location web-dashboard
+   npm install
+   npm run dev
+   ```
+
+   Open `http://127.0.0.1:5173`. The Vite server forwards only `/api` requests to
+   the local Python process. To serve a production build directly from Python, run
+   `npm run build` in `web-dashboard`, then open `http://127.0.0.1:8000` while
+   `python -m pulse.web --profile sandbox` is running.
+
+### Data behavior and limits
+
+- Prometheus queries use the configured sandbox UID and existing Mojaloop
+  `moja_ml_tx_transfer_{prepare,fulfil}_{bucket,count}` histograms/counters,
+  `moja_ml_notification_event_delivery_{sum,count}` callback metrics,
+  kube-state-metrics replica series, and configured Istio
+  `istio_request_duration_milliseconds_bucket` / `istio_requests_total` series.
+  Histogram values are displayed as per-leg latency, never end-to-end transfer
+  latency; Istio 5xx values remain service-level signals.
+- Loki queries use the configured sandbox UID, `namespace="mojaloop"` and the
+  observed `service_name` label. Matching log lines are diagnostic samples;
+  credential-like values are redacted before display.
+- The application does not access MySQL, call participant APIs, or initiate test
+  transactions. Terminal transaction outcomes, transfer details, liquidity, and
+  reserved-transfer state remain **NO DATA** until real telemetry is exposed.
+- No recent callback activity is shown as **NO RECENT ACTIVITY**, not as an
+  inactive participant. Kubernetes replica status is not transaction success.
+- If Grafana credentials are missing or denied, each affected source reports
+  **BLOCKED** or **ERROR** independently; the UI remains usable and does not
+  substitute fabricated values. Current alert state is read only when the token
+  has alert-read permission.
+- Automated checks use mocks; live queries require the authorized server-side
+  token. The logged-in browser session alone is not shared with the local backend.
